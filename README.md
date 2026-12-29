@@ -140,6 +140,17 @@ try (Document doc = Docx.open(Path.of("in.docx"))) {
 
 Apache POI 被传递引入（`compile` 作用域）；消费方无需额外配置。
 
+### 用纯 Java 编译和编辑文档
+
+[报价单示例](./nondocx-examples/src/main/java/io/github/nondirectional/docx/examples/CompilerExample.java)演示如何从 Markdown 创建文档，在两处“原价”中只改报价段，填入金额后保存并重开。
+直接调用编译器无需启动 Agent 或配置模型密钥。[引入 nondocx-toolkit](./docs/07-toolkit.md#8-maven-坐标) 时，Maven 默认会传递引入 `nondocx-core` 和 `chain`。
+
+在仓库根目录用 Bash 运行以下命令，构建完成后会在没有 Agent 依赖的类路径上运行同一份示例。
+
+```bash
+mvn -B -ntp verify && bash scripts/check-compiler-boundary.sh
+```
+
 ## 要求
 
 - **Java 11 或以上**

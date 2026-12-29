@@ -2996,6 +2996,54 @@ class PatchEngineTest {
   }
 
   @Test
+  void strictReadRejectsSameContentInAnotherDocumentBeforeWriting() {
+    try (Document source = sample();
+        Document other = sample()) {
+      ReadSnapshot read = MarkdownView.renderForEdit(source, 0, "quote", 1L).snapshot();
+      var batch = ops(op("op", "delete", "anchor", "p0@" + read.viewId()));
+      String before = other.raw().getDocument().getBody().xmlText();
+
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () -> PatchEngine.applyFromRead(other, batch, REPORT_CN, false, read, 1L));
+      assertThat(other.raw().getDocument().getBody().xmlText()).isEqualTo(before);
+    }
+  }
+
+  @Test
+  void strictSecondBareAnchorRejectsEntireBatchBeforeCallback() {
+    try (Document doc = sample()) {
+      ReadSnapshot read = MarkdownView.renderForEdit(doc, 0, "quote", 1L).snapshot();
+      var batch =
+          ops(
+              op(
+                  "op",
+                  "replace_text",
+                  "anchor",
+                  "p0@" + read.viewId(),
+                  "find",
+                  "第一段",
+                  "text",
+                  "已改"),
+              op("op", "delete", "anchor", "p1"));
+      String before = doc.raw().getDocument().getBody().xmlText();
+      var calls = new java.util.concurrent.atomic.AtomicInteger();
+
+      for (boolean dryRun : new boolean[] {true, false}) {
+        PatchException failure =
+            catchPatchException(
+                () ->
+                    PatchEngine.applyFromRead(
+                        doc, batch, REPORT_CN, dryRun, read, 1L, calls::incrementAndGet));
+        assertThat(failure.code()).isEqualTo(ToolResultCode.INVALID_REF);
+        assertThat(failure).hasMessageContaining("op[1]");
+        assertThat(calls.get()).isZero();
+        assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(before);
+      }
+    }
+  }
+
+  @Test
   void strictTableSetCellCoordinateIdentityAndProjectionMatrix() {
     try (Document doc = Docx.create()) {
       var table = doc.addTable();

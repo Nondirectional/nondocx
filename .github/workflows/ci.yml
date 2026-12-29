@@ -30,3 +30,6 @@ jobs:
 
       - name: Build and verify
         run: mvn --batch-mode --no-transfer-progress verify
+
+      - name: Check compiler dependency boundary
+        run: bash scripts/check-compiler-boundary.sh

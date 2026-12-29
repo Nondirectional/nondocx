@@ -636,7 +636,23 @@ tk.session.closeDocx(docId);
 </dependency>
 ```
 
-传递引入 `nondocx-core`。Agent 框架（nonchain）需消费方自行引入。
+Maven 默认传递引入 `nondocx-core` 和 Agent 框架 `io.github.nondirectional:chain`。使用工具注册或结果编解码时请保留默认依赖。
+
+### 直接调用编译器
+
+[纯 Java 报价单示例](../nondocx-examples/src/main/java/io/github/nondirectional/docx/examples/CompilerExample.java)不需要模型密钥。报价和备注都含有“原价”，程序按完整段落文本选中唯一目标，只把报价改为“含税价 100 元”。备注保持原样。
+
+1. 用 `MarkdownView.renderForEdit` 读取文档，从返回的快照中取出完整锚点。视图截断或匹配不唯一时停止编辑，扩大读取范围或重新选择目标。
+2. 用 `PatchEngine.applyFromRead` 预演。若文档、快照和代次均未变化，可用相同参数把 `dryRun` 改为 `false` 正式写入。调用方负责保管最新快照，写入或换文档后应丢弃旧快照，下次编辑前重读。
+3. 预检失败不会写入。直接调用时，执行中途失败可能已写入部分内容。示例会丢弃工作文档，业务程序可预先保留副本。工具层的批次恢复由 `CompilerTools` 管理。
+
+在仓库根目录执行隔离检查和示例。
+
+```bash
+mvn -B -ntp verify && bash scripts/check-compiler-boundary.sh
+```
+
+脚本先单独编译编译器源码和两个共享类型，再使用本次构建的 core、toolkit 主 JAR 和 core 的运行依赖重开报价单。该验证只覆盖示例调用链，不保证排除 `chain` 后所有工具都能运行。
 
 ---
 

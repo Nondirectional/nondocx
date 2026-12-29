@@ -19,7 +19,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
  * 文档 patch 引擎：对<b>既有</b>文档应用一批原子编辑操作。
@@ -85,9 +84,6 @@ import java.util.regex.Pattern;
  * <p>op 数组来自 nonchain 还原的 {@code List<LinkedHashMap>}；本类只读 Map，不依赖 JSON 库。
  */
 public final class PatchEngine {
-
-  private static final Pattern FULL_ANCHOR_PATTERN =
-      Pattern.compile("[pt](0|[1-9][0-9]*)@[0-9a-f]{16}");
 
   /** preflight 失败：消息含第几个 op 与原因，code 给出结构化错误码；抛出时保证零写入。 */
   public static final class PatchException extends IllegalArgumentException {
@@ -405,7 +401,10 @@ public final class PatchEngine {
       StyleProfile p) {
     String kind = str(op, "op", index);
     String anchor = op.get("anchor") == null ? null : String.valueOf(op.get("anchor")).trim();
-    if (snapshot.ctx == null && anchor != null && !anchor.isEmpty() && deleted.contains(anchor)) {
+    if (!snapshot.targets.isStrict()
+        && anchor != null
+        && !anchor.isEmpty()
+        && deleted.contains(anchor)) {
       throw new PatchException("op[" + index + "] 锚点 " + anchor + " 已被本 patch 前序 op 删除，不能再用");
     }
     switch (kind) {
@@ -437,16 +436,16 @@ public final class PatchEngine {
         preResolveParagraphOp(index, anchor, "tracked.set_style", snapshot, deleted, textClaims);
         return planTrackedSetStyle(index, op, anchor, snapshot);
       case "footer.set_page_number":
-        rejectRedundantAnchor(index, kind, anchor, snapshot.ctx != null);
+        rejectRedundantAnchor(index, kind, anchor, snapshot.targets.isStrict());
         return planFooterPageNumber(index, op);
       case "header.set_text":
-        rejectRedundantAnchor(index, kind, anchor, snapshot.ctx != null);
+        rejectRedundantAnchor(index, kind, anchor, snapshot.targets.isStrict());
         return planHeaderSetText(index, op);
       case "comment.add":
         preResolveParagraphOp(index, anchor, null, snapshot, deleted, textClaims);
         return planCommentAdd(index, op, anchor, snapshot);
       case "comment.reply":
-        rejectRedundantAnchor(index, kind, anchor, snapshot.ctx != null);
+        rejectRedundantAnchor(index, kind, anchor, snapshot.targets.isStrict());
         return planCommentReply(index, op, snapshot);
       default:
         throw new PatchException(
@@ -468,13 +467,13 @@ public final class PatchEngine {
       Snapshot snapshot,
       Set<String> deleted,
       Map<String, Integer> textClaims) {
-    if (snapshot.ctx == null) {
+    if (!snapshot.targets.isStrict()) {
       if (claimKind != null) {
         claimAnchor(index, anchor, claimKind, textClaims, false);
       }
       return;
     }
-    snapshot.requireParagraph(anchor, index);
+    snapshot.targets.requireParagraph(anchor, index);
     if (deleted.contains(anchor)) {
       throw new PatchException(
           ToolResultCode.INVALID_ARGUMENT,
@@ -551,8 +550,8 @@ public final class PatchEngine {
     switch (position) {
       case "before":
       case "after":
-        anchorParagraph = snapshot.requireParagraph(anchor, index);
-        if (snapshot.ctx != null && deleted.contains(anchor)) {
+        anchorParagraph = snapshot.targets.requireParagraph(anchor, index);
+        if (snapshot.targets.isStrict() && deleted.contains(anchor)) {
           throw new PatchException(
               ToolResultCode.INVALID_ARGUMENT,
               "op[" + index + "] 锚点 " + anchor + " 已被本 patch 前序 op 删除，不能再用");
@@ -560,7 +559,7 @@ public final class PatchEngine {
         break;
       case "start":
       case "end":
-        if (snapshot.ctx != null && anchor != null && !anchor.isEmpty()) {
+        if (snapshot.targets.isStrict() && anchor != null && !anchor.isEmpty()) {
           throw new PatchException(
               ToolResultCode.INVALID_ARGUMENT,
               "op["
@@ -616,7 +615,7 @@ public final class PatchEngine {
 
   private static PlannedOp planReplaceText(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot) {
-    Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    Paragraph paragraph = snapshot.targets.requireParagraph(anchor, index);
     String find = str(op, "find", index);
     String text = str(op, "text", index);
     String current = paragraph.text();
@@ -709,7 +708,7 @@ public final class PatchEngine {
 
   private static PlannedOp planDelete(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot, Set<String> deleted) {
-    Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    Paragraph paragraph = snapshot.targets.requireParagraph(anchor, index);
     snapshot.deletes.add(new DeleteRef(index, anchor, paragraph));
     deleted.add(anchor);
     return new PlannedOp("delete " + anchor) {
@@ -734,7 +733,7 @@ public final class PatchEngine {
 
   private static PlannedOp planSetStyle(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot) {
-    Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    Paragraph paragraph = snapshot.targets.requireParagraph(anchor, index);
     String style = op.get("style") == null ? null : String.valueOf(op.get("style")).trim();
     Object alignRaw = op.get("align");
     Object spacingRaw = op.get("line_spacing");
@@ -828,11 +827,11 @@ public final class PatchEngine {
 
   private static PlannedOp planTableSetCell(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot) {
-    Table table = snapshot.requireTable(anchor, index);
+    Table table = snapshot.targets.requireTable(anchor, index);
     int row = intValue(op.get("row"), index, "row");
     int col = intValue(op.get("col"), index, "col");
-    if (snapshot.ctx != null) {
-      checkStrictTableCell(snapshot.ctx, table, anchor, row, col, index);
+    if (snapshot.targets.isStrict()) {
+      snapshot.targets.checkStrictTableCell(table, anchor, row, col, index);
     }
     String text = str(op, "text", index);
     if (row < 0 || row >= table.rows().size()) {
@@ -903,7 +902,7 @@ public final class PatchEngine {
 
   private static PlannedOp planTableAddRow(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot) {
-    Table table = snapshot.requireTable(anchor, index);
+    Table table = snapshot.targets.requireTable(anchor, index);
     List<String> cells = new ArrayList<>();
     Object raw = op.get("cells");
     if (raw instanceof List) {
@@ -953,7 +952,7 @@ public final class PatchEngine {
    */
   private static PlannedOp planTrackedInsert(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot) {
-    Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    Paragraph paragraph = snapshot.targets.requireParagraph(anchor, index);
     String text = str(op, "text", index);
     String author = author(op, index);
     List<MarkdownDoc.Span> spans = MarkdownParser.parseInline(text);
@@ -992,7 +991,7 @@ public final class PatchEngine {
    */
   private static PlannedOp planTrackedFindOp(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot, boolean deleteOnly) {
-    Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    Paragraph paragraph = snapshot.targets.requireParagraph(anchor, index);
     String find = str(op, "find", index);
     String author = author(op, index);
     String text = deleteOnly ? null : str(op, "text", index);
@@ -1050,63 +1049,6 @@ public final class PatchEngine {
     };
   }
 
-  /** 严格模式 table.set_cell 读时坐标、投影可写性、批前当前格身份三重核对。 */
-  private static void checkStrictTableCell(
-      ReadContext ctx, Table table, String anchor, int row, int col, int index) {
-    ReadSnapshot.TableAnchor entry = ctx.readSnapshot.table(anchor);
-    if (entry == null) {
-      throw new PatchException(
-          ToolResultCode.STALE_REF,
-          "op[" + index + "] 表格锚点 " + anchor + " 无有效表格记录，请重新 read_document 并按内容选择新锚点");
-    }
-    if (row < 0 || row >= entry.rowCount() || col < 0 || col >= entry.rowCellCounts().get(row)) {
-      throw new PatchException(
-          ToolResultCode.INVALID_ARGUMENT,
-          "op["
-              + index
-              + "] "
-              + anchor
-              + " 单元格坐标 ("
-              + row
-              + ","
-              + col
-              + ") 在读取时已越界（读取时共 "
-              + entry.rowCount()
-              + " 行，各行真实格数 "
-              + entry.rowCellCounts()
-              + "）");
-    }
-    Object expectedRaw = entry.cellRaw(row, col);
-    if (expectedRaw == null) {
-      throw new PatchException(
-          ToolResultCode.INVALID_ARGUMENT,
-          "op["
-              + index
-              + "] "
-              + anchor
-              + " 的单元格 ("
-              + row
-              + ","
-              + col
-              + ") 未在 read_document 视图中完整投影（补白格或未投影额外列），不可写");
-    }
-    if (row >= table.rows().size()
-        || col >= table.rows().get(row).cells().size()
-        || table.rows().get(row).cells().get(col).raw() != expectedRaw) {
-      throw new PatchException(
-          ToolResultCode.STALE_REF,
-          "op["
-              + index
-              + "] 表格锚点 "
-              + anchor
-              + " 的单元格 ("
-              + row
-              + ","
-              + col
-              + ") 在读取后已消失或被其他格占用，请重新 read_document 并按内容选择新锚点");
-    }
-  }
-
   /**
    * tracked.set_style：以修订方式（rPrChange）变更<b>既有文字</b>的 bold/italic（v5）。
    *
@@ -1120,7 +1062,7 @@ public final class PatchEngine {
    */
   private static PlannedOp planTrackedSetStyle(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot) {
-    Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    Paragraph paragraph = snapshot.targets.requireParagraph(anchor, index);
     String find = str(op, "find", index);
     String author = author(op, index);
     Boolean bold = op.get("bold") == null ? null : booleanValue(op.get("bold"), index, "bold");
@@ -1279,7 +1221,7 @@ public final class PatchEngine {
    */
   private static PlannedOp planCommentAdd(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot) {
-    Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    Paragraph paragraph = snapshot.targets.requireParagraph(anchor, index);
     String text = str(op, "text", index);
     String author = author(op, index);
     return new PlannedOp("comment.add " + anchor + " 「" + text + "」") {
@@ -1689,16 +1631,13 @@ public final class PatchEngine {
     }
   }
 
-  /** preflight 期对文档的一次批前快照：位置短 ID → 批前活对象（序号口径与 bodyElements 一致）。 */
+  /** 批前目标与本批计划期间收集的冲突信息。 */
   private static final class Snapshot {
 
     /** 活文档本身：comment.reply 的批注存在性校验需要按 id 查批注（无段落/表格锚点可用）。 */
     final Document doc;
 
-    final ReadContext ctx;
-
-    final Map<String, Paragraph> paragraphs = new HashMap<>();
-    final Map<String, Table> tables = new HashMap<>();
+    final PatchTargets targets;
 
     /** C3 同批冲突检查收集：仅记录通过自身预检的合法计划项。 */
     final List<ReplyRef> replies = new ArrayList<>();
@@ -1708,156 +1647,10 @@ public final class PatchEngine {
 
     Snapshot(Document doc, ReadContext ctx) {
       this.doc = doc;
-      this.ctx = ctx;
-      int p = 0;
-      int t = 0;
-      for (var element : doc.bodyElements()) {
-        if (element instanceof Paragraph) {
-          paragraphs.put("p" + p++, (Paragraph) element);
-        } else if (element instanceof Table) {
-          tables.put("t" + t++, (Table) element);
-        }
-      }
-    }
-
-    Paragraph requireParagraph(String anchor, int index) {
-      if (ctx != null) {
-        return requireStrictParagraph(anchor, index);
-      }
-      Paragraph paragraph = anchor == null ? null : paragraphs.get(anchor);
-      if (paragraph == null) {
-        throw new PatchException(
-            "op["
-                + index
-                + "] 段落锚点 "
-                + anchor
-                + " 不存在（read_document 后再引用，共 "
-                + paragraphs.size()
-                + " 段）");
-      }
-      return paragraph;
-    }
-
-    Table requireTable(String anchor, int index) {
-      if (ctx != null) {
-        return requireStrictTable(anchor, index);
-      }
-      Table table = anchor == null ? null : tables.get(anchor);
-      if (table == null) {
-        throw new PatchException(
-            "op[" + index + "] 表格锚点 " + anchor + " 不存在（共 " + tables.size() + " 个表格）");
-      }
-      return table;
-    }
-
-    private Paragraph requireStrictParagraph(String anchor, int index) {
-      String token = anchor == null ? null : anchor.trim();
-      ReadSnapshot rs = checkStrictAnchor(token, index, 'p');
-      ReadSnapshot.ParagraphAnchor entry = rs.paragraph(token);
-      if (entry == null) {
-        throw new PatchException(
-            ToolResultCode.INVALID_REF,
-            "op["
-                + index
-                + "] 锚点 "
-                + token
-                + " 未在本次 read_document 视图中完整展示（可能被截断或未签发），"
-                + "请复制完整已展示锚点，必要时调大 max_chars 重新 read_document");
-      }
-      Paragraph paragraph = paragraphs.get("p" + entry.index());
-      if (paragraph == null || paragraph.raw() != entry.raw()) {
-        throw new PatchException(
-            ToolResultCode.STALE_REF,
-            "op["
-                + index
-                + "] 锚点 "
-                + token
-                + " 指向的段落位置或对象在读取后已变化（位置被占用或原对象已移动/删除），"
-                + "请重新 read_document 并按内容选择新锚点");
-      }
-      return paragraph;
-    }
-
-    private Table requireStrictTable(String anchor, int index) {
-      String token = anchor == null ? null : anchor.trim();
-      ReadSnapshot rs = checkStrictAnchor(token, index, 't');
-      ReadSnapshot.TableAnchor entry = rs.table(token);
-      if (entry == null) {
-        throw new PatchException(
-            ToolResultCode.INVALID_REF,
-            "op["
-                + index
-                + "] 表格锚点 "
-                + token
-                + " 未在本次 read_document 视图中完整展示（可能被截断或表格未完整展示），"
-                + "请复制完整已展示锚点，必要时调大 max_chars 重新 read_document");
-      }
-      Table table = tables.get("t" + entry.index());
-      if (table == null || table.raw() != entry.raw()) {
-        throw new PatchException(
-            ToolResultCode.STALE_REF,
-            "op["
-                + index
-                + "] 表格锚点 "
-                + token
-                + " 指向的表格位置或对象在读取后已变化（原表移动/删除或位置被另一表占用），"
-                + "请重新 read_document 并按内容选择新锚点");
-      }
-      return table;
-    }
-
-    /** 严格锚点 1–4 步核对：缺参/格式（INVALID_REF）→ 类型（REF_TYPE_MISMATCH）→ 快照归属（STALE_REF）。 */
-    private ReadSnapshot checkStrictAnchor(String token, int index, char expectedType) {
-      String label = expectedType == 'p' ? "段落" : "表格";
-      if (token == null || token.isEmpty()) {
-        throw new PatchException(
-            ToolResultCode.INVALID_ARGUMENT,
-            "op["
-                + index
-                + "] 缺少必填"
-                + label
-                + "锚点 anchor，请从 read_document 视图复制完整锚点（如 "
-                + (expectedType == 'p' ? "p0@7cd41a036b29e50f" : "t0@7cd41a036b29e50f")
-                + "）");
-      }
-      if (!FULL_ANCHOR_PATTERN.matcher(token).matches()) {
-        throw new PatchException(
-            ToolResultCode.INVALID_REF,
-            "op["
-                + index
-                + "] 锚点 \""
-                + token
-                + "\" 格式非法，不是完整锚点（语法 [pt](0|[1-9][0-9]*)@[0-9a-f]{16}）；"
-                + "请从 read_document 视图复制完整 token（如 p0@7cd41a036b29e50f），截断时调大 max_chars 重读");
-      }
-      if (token.charAt(0) != expectedType) {
-        throw new PatchException(
-            ToolResultCode.REF_TYPE_MISMATCH,
-            "op["
-                + index
-                + "] 锚点 "
-                + token
-                + " 是"
-                + (token.charAt(0) == 't' ? "表格" : "段落")
-                + "锚点，当前操作需要"
-                + label
-                + "锚点；请从 read_document 复制对应类型的完整锚点");
-      }
-      ReadSnapshot rs = ctx.readSnapshot;
-      if (rs == null
-          || rs.documentIdentity() != doc.raw()
-          || rs.generation() != ctx.currentGeneration
-          || !token.substring(token.indexOf('@') + 1).equals(rs.viewId())) {
-        throw new PatchException(
-            ToolResultCode.STALE_REF,
-            "op["
-                + index
-                + "] 锚点 "
-                + token
-                + " 已失效或不属于当前句柄本次读取（未读、旧读、跨句柄或正式写入/换文档后失效），"
-                + "请重新 read_document 并按内容选择新锚点");
-      }
-      return rs;
+      this.targets =
+          ctx == null
+              ? PatchTargets.positional(doc)
+              : PatchTargets.strict(doc, ctx.readSnapshot, ctx.currentGeneration);
     }
   }
 
