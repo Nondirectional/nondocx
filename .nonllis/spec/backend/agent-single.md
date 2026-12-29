@@ -482,11 +482,11 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
   父锚点保留且符合第一期范围规则的 `replace_text` 普通范围替换（执行时再定位父锚点）。
   执行期调 core `Comments.reply`（`Comments.reply` 本身支持多级回复与单元格段落，编译器层只限制根批注；`read_document` 不观测单元格批注行但已知 `comment_id` 可回），
   `changed` 记 `comment#<id>`。未知运行期异常不包装成预检失败，在 `CompilerTools` 会话入口走执行期备用恢复（`batch_rolled_back`）或隔离（`session_invalidated`）分支；底层直接调用路径保留原执行期异常边界。
-- **fill_template 的重写策略与写入标记**（P2 收尾，2026-10-30；2026-12-29 第三期补批次恢复与 `writeApplied`）：模板填充在句柄、`expected_generation` 与非空 `data` 检查通过后、调用 `TemplateFiller.fill` 前准备一次备用文档。正常返回（含零命中 `placeholdersFilled==0` 或纯缺键零写入）**清除**当前句柄位置读取快照（正常成功不清 `RunRef`/不增代次）；执行期 `RuntimeException` 走备用恢复 `batch_rolled_back`（`phase="fill"`、无 `opIndex`、代次 +1、清快照）或恢复失败 `session_invalidated`；`data` 空等入参预检失败 0 备份并保留快照。`FillResult.writeApplied()`/`data.writeApplied` 从实际写分支记录（`removeParagraph`、`removeRow` 含空列表删行、`copyRowTo`、`rewriteParagraphText` 实际 run 创建/赋值），纯缺键无写入为 `false`；只有 `writeApplied=true` 才使 `compilerWriteCount` +1，但快照清除不依赖它。底层 `TemplateFiller.fill` 直接调用不带会话恢复能力。跨 run 占位符按 `paragraph.text()`
-  合并命中后，重写用「首 run 承载全文、其余 run 清空」——**不要**删光重建单 run：重建要克隆
-  样式，而 `Run.font()` 写侧是四槽同写，会把西文字体名写进 eastAsia 槽污染中文。表格模板行
-  复制必须走 core `Table.copyRowTo`。缺 key 的占位符**保留原样 + warning**（模型可补数据
-  重试），不做 preflight 拒绝——宽容降级优于静默清空。
+- **fill_template 的会话与回执**（第四期，2026-12-29）。`CompilerTools` 在句柄、`expected_generation` 与非空 `data` 检查通过后准备一次备用文档，直接调用 `TemplateFiller.fill`。预检失败保留快照且不备份。正常返回即清除该句柄的位置快照，含纯告警与零命中，代次不变。只有实际写入才使 `compilerWriteCount` 增加一次。执行期异常恢复为 `batch_rolled_back`（`phase="fill"`、无 `opIndex`、代次加一、清快照）或隔离为 `session_invalidated`。Java 直接调用引擎需自行管理异常恢复。
+- **按段局部填值**。以段落原文的 UTF-16 下标一次匹配。普通缺键或 `null` 保留该字段。预检所有待写范围，通过后按起点倒序调用字符串 `replaceRange` 或 `deleteRange`，绝不把整段并到首 run。值按字面写入，不递归、不解析 Markdown。只有成功写入的值字段计数，控制标记不计数。结构不安全保留整段。仅在只读结构检查中将 `UnsupportedFeatureException` 降为告警，求值和写入异常必须向上传播。
+- **先确认结构再处理控制标记**。`ParagraphTextSnapshots` 补查 XML，覆盖新插入和刚接受的修订，快照偏移不可直接写入。正文条件标记须配对、独占普通段落且两个边界均可安全删除。无法确认时保留该块并告警。正常配对时仍按原真假值删除标记或整块，缺键为假。普通表格段落还应检查当前段、格及行的结构修订，保护待删除格的原字段，保留独立安全格的填值能力。
+- **表格以一条源行为重试单位**。一个开标记和可选的同键闭标记，按单元格内各段识别，不能跨段拼接。先查整行 XML（含待删除格）并比对所有段落，再查全部元素的字段。元素优先，未提供才回退外层，显式 `null` 不回退，标量用 `{{.}}`。`{{#items}}{{name}}` 若收到非列表或任一元素仍有缺项，不得先按外层数据填值或复制部分行。结构安全且数据齐备才用 `copyRepeatableRowTo` 按序复制、清除标记并最终移除源行。空列表明确删除安全行，即使三个业务计数全零，`writeApplied` 仍为真。
+- **提示与防回归**。`warnings` 最多 50 条，键和位置使用处理时下标（从 0 开始）。`retryHint()` 取首条需要处理的提示并进入工具 `message`，确保 demo 精简后仍可指导重试。空列表删除本身不要求补交。`TemplateFillerTest` 核对原 XML、重开补交、`rejectCell(id)` 撤销单元格删除后的内容。`CompilerToolsTest` 核对后一行失败时恢复前批、清除本批副本，`SurfaceSwitchTest` 核对精简消息。
 - **POI 5.3 表行缓存的脱链陷阱**（P2 收尾，字节码验证）：`XWPFTable.addRow(row,pos)` 把传入
   wrapper 塞进 `tableRows` 缓存，却把内容**复制**进自建的新 tr——传入脱链 copy 时，经返回行的
   写入落进不在文档树里的对象，**内存读正确、落盘 XML 原样**（fill_template 首版 eval 踩中；

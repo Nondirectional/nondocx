@@ -565,7 +565,7 @@ public final class CompilerTools extends ToolkitToolContext {
               + "{{#key}}…{{/key}} 整段标记为条件块（key 为 false/缺失/空列表时删除块内段落）；"
               + "表格里任一单元格含 {{#key}} 的行是模板行，data[key] 为列表时按元素复制（行内 {{field}} "
               + "取元素字段，标量元素用 {{.}}，复制行保留模板行格式）。缺 key 的占位符保留原样并在 "
-              + "warnings 里提示。用户给出「模板 + 数据」时用它，比逐段 edit 更稳。"
+              + "warnings 里提示。列表缺失、类型错误或元素缺字段时保留整行，补齐后重试。空列表删除可安全处理的模板行。"
               + "结果自带质量检查反馈（qualityIssues）。正式填充若中途失败会自动撤销本批（batch_rolled_back，代次加 1，需重新 read_document 后再编辑）；"
               + "成功回执 writeApplied 表示是否实际写入文档（纯缺键未写入时为 false，不触发写入计数）并清除旧读取快照。")
   @ToolCapability(
@@ -640,8 +640,9 @@ public final class CompilerTools extends ToolkitToolContext {
     out.put("paragraphsDropped", result.paragraphsDropped());
     out.put("warnings", result.warnings());
     Map<String, Object> fallbackData = new LinkedHashMap<>(out);
+    String hint = result.retryHint().isEmpty() ? "" : "。" + result.retryHint();
     String fallbackMessage =
-        "模板填充完成（writeApplied=" + result.writeApplied() + "，代次 " + committedGeneration + "）";
+        "模板填充完成（writeApplied=" + result.writeApplied() + "，代次 " + committedGeneration + "）" + hint;
     return renderAfterCommit(
         () -> {
           String message =
@@ -652,9 +653,8 @@ public final class CompilerTools extends ToolkitToolContext {
                   + " 行，删除 "
                   + result.paragraphsDropped()
                   + " 段"
-                  + (result.warnings().isEmpty()
-                      ? ""
-                      : "，警告 " + result.warnings().size() + " 条（缺数据的占位符保留原样）")
+                  + (result.warnings().isEmpty() ? "" : "，警告 " + result.warnings().size() + " 条")
+                  + hint
                   + qualityPostCondition(out, document(docId));
           return ToolResult.ok(out, message);
         },

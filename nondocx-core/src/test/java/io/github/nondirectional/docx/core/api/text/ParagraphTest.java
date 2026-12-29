@@ -239,7 +239,7 @@ class ParagraphTest {
     assertThatThrownBy(() -> p.copyRun(-1)).isInstanceOf(IndexOutOfBoundsException.class);
   }
 
-  // ---------- 首期：validateTextRange / replaceRange ----------
+  // ---------- 普通文本范围校验、替换与删除 ----------
 
   @Test
   void validateTextRangeIsReadOnlyAndValidatesBoundsAndSurrogates() {
@@ -260,13 +260,17 @@ class ParagraphTest {
             .isInstanceOf(DocxOperationException.class);
         assertThatThrownBy(() -> p.replaceRange(range[0], range[1], List.of("x")))
             .isInstanceOf(DocxOperationException.class);
+        assertThatThrownBy(() -> p.deleteRange(range[0], range[1]))
+            .isInstanceOf(DocxOperationException.class);
         assertThat(p.raw().getCTP().xmlText()).isEqualTo(beforeXml);
       }
 
       // 参数先校验、零写入
       assertThatThrownBy(() -> p.replaceRange(0, 1, (String) null))
           .isInstanceOf(DocxOperationException.class);
-      assertThatThrownBy(() -> p.replaceRange(0, 1, "")).isInstanceOf(DocxOperationException.class);
+      assertThatThrownBy(() -> p.replaceRange(0, 1, ""))
+          .isInstanceOf(DocxOperationException.class)
+          .hasMessageContaining("deleteRange");
       assertThatThrownBy(() -> p.replaceRange(0, 1, (List<String>) null))
           .isInstanceOf(DocxOperationException.class);
       assertThatThrownBy(() -> p.replaceRange(0, 1, List.of()))
@@ -274,9 +278,122 @@ class ParagraphTest {
       assertThatThrownBy(() -> p.replaceRange(0, 1, Arrays.asList("a", null)))
           .isInstanceOf(DocxOperationException.class);
       assertThatThrownBy(() -> p.replaceRange(0, 1, List.of("a", "")))
-          .isInstanceOf(DocxOperationException.class);
+          .isInstanceOf(DocxOperationException.class)
+          .hasMessageContaining("deleteRange");
       assertThat(p.text()).isEqualTo("A😀 B");
       assertThat(p.raw().getCTP().xmlText()).isEqualTo(beforeXml);
+    }
+  }
+
+  @Test
+  void deleteRangeJoinsSingleRunInPlaceAndSupportsFurtherEdits() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      Run run = p.addRun("甲😀乙").bold().color("135790");
+      setEastAsia(run, "宋体");
+      String style = run.raw().getCTR().getRPr().xmlText();
+
+      assertThat(p.deleteRange(1, 3)).isSameAs(p);
+      assertThat(p.text()).isEqualTo("甲乙");
+      assertThat(p.run(0).raw()).isSameAs(run.raw());
+      assertThat(run.raw().getCTR().getRPr().xmlText()).isEqualTo(style);
+      p.deleteRange(0, 1).replaceRange(0, 1, "丙");
+      assertThat(run.text()).isEqualTo("丙");
+      assertThat(reopenText(doc)).isEqualTo("丙");
+    }
+  }
+
+  @Test
+  void deleteRangeAcrossRunsKeepsEdgeStylesSpacesAndOutsideReferences() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      Run before = p.addRun("前");
+      Run left = p.addRun("总额 {{").bold().color("112233");
+      setEastAsia(left, "黑体");
+      p.addRun("amount").underline();
+      Run right = p.addRun("}} 元").italic().color("334455");
+      setEastAsia(right, "楷体");
+      Run after = p.addRun("后");
+      String beforeXml = before.raw().getCTR().xmlText();
+      String afterXml = after.raw().getCTR().xmlText();
+      String leftStyle = left.raw().getCTR().getRPr().xmlText();
+      String rightStyle = right.raw().getCTR().getRPr().xmlText();
+
+      p.deleteRange(4, 4 + "{{amount}}".length());
+      assertThat(p.text()).isEqualTo("前总额  元后");
+      assertThat(p.raw().getRuns()).hasSize(4);
+      assertThat(p.raw().getIRuns()).containsExactlyElementsOf(p.raw().getRuns());
+      assertThat(p.run(0).raw()).isSameAs(before.raw());
+      assertThat(p.run(3).raw()).isSameAs(after.raw());
+      assertThat(before.raw().getCTR().xmlText()).isEqualTo(beforeXml);
+      assertThat(after.raw().getCTR().xmlText()).isEqualTo(afterXml);
+      assertThat(p.run(1).raw().getCTR().getRPr().xmlText()).isEqualTo(leftStyle);
+      assertThat(p.run(2).raw().getCTR().getRPr().xmlText()).isEqualTo(rightStyle);
+      after.text("尾");
+      assertThat(p.text()).isEqualTo("前总额  元尾");
+      try (Document reopened = Docx.open(new ByteArrayInputStream(toBytes(doc)))) {
+        Paragraph back = reopened.paragraph(0);
+        assertThat(back.runs()).extracting(Run::text).containsExactly("前", "总额 ", " 元", "尾");
+        assertThat(back.run(1).isBold()).isTrue();
+        assertThat(back.run(1).fontEastAsia()).isEqualTo("黑体");
+        assertThat(back.run(2).isItalic()).isTrue();
+        assertThat(back.run(2).fontEastAsia()).isEqualTo("楷体");
+        for (int i : List.of(1, 2)) {
+          assertThat(back.run(i).raw().getCTR().getTArray(0).getSpace())
+              .isEqualTo(org.apache.xmlbeans.impl.xb.xmlschema.SpaceAttribute.Space.PRESERVE);
+        }
+        assertThat(reopened.trackedChanges().list()).isEmpty();
+      }
+    }
+  }
+
+  @Test
+  void deleteRangeEmptiesBodyAndCellParagraphsWithoutRemovingProperties() {
+    try (Document doc = Docx.create()) {
+      Paragraph body = doc.addParagraph("{{name}}").alignment(Alignment.CENTER);
+      Paragraph cell = doc.addTable().addRow().addCell().addParagraph().alignment(Alignment.RIGHT);
+      cell.addRun("{{#");
+      cell.addRun("items}}");
+      for (Paragraph p : List.of(body, cell)) {
+        String properties = p.raw().getCTP().getPPr().xmlText();
+        p.deleteRange(0, p.text().length());
+        assertThat(p.text()).isEmpty();
+        assertThat(p.raw().getCTP().getPPr().xmlText()).isEqualTo(properties);
+        assertThat(p.raw().getCTP().sizeOfRArray()).isZero();
+        assertThat(p.raw().getRuns()).isEmpty();
+        assertThat(p.raw().getIRuns()).isEmpty();
+      }
+      assertThat(doc.trackedChanges().list()).isEmpty();
+      try (Document reopened = Docx.open(new ByteArrayInputStream(toBytes(doc)))) {
+        assertThat(reopened.paragraph(0)).isEqualTo(body);
+        assertThat(reopened.tables().get(0).row(0).cell(0).paragraph(0)).isEqualTo(cell);
+        assertThat(reopened.trackedChanges().list()).isEmpty();
+      }
+      body.addRun("新正文");
+      assertThat(body.text()).isEqualTo("新正文");
+    }
+  }
+
+  @Test
+  void deleteRangePreservesCommentAnchorsAndCachedZeroWidthReference() {
+    try (Document source = Docx.create()) {
+      Paragraph original = source.addParagraph("目标");
+      String id = original.addComment("作者", "保留").id();
+      try (Document doc = Docx.open(new ByteArrayInputStream(toBytes(source)))) {
+        Paragraph p = doc.paragraph(0);
+        var reference = p.run(1).raw();
+        p.deleteRange(0, p.text().length());
+        assertThat(p.text()).isEmpty();
+        assertThat(p.raw().getRuns()).containsExactly(reference);
+        assertThat(p.raw().getIRuns()).containsExactly(reference);
+        try (Document reopened = Docx.open(new ByteArrayInputStream(toBytes(doc)))) {
+          var ctp = reopened.paragraph(0).raw().getCTP();
+          assertThat(ctp.getCommentRangeStartArray(0).getId()).hasToString(id);
+          assertThat(ctp.getCommentRangeEndArray(0).getId()).hasToString(id);
+          assertThat(ctp.getRArray(0).getCommentReferenceArray(0).getId()).hasToString(id);
+          assertThat(reopened.comments().list().get(0).id()).isEqualTo(id);
+        }
+      }
     }
   }
 
@@ -432,27 +549,34 @@ class ParagraphTest {
   }
 
   @Test
-  void validateAndReplaceRejectUnsupportedStructuresWithoutWrite() {
+  void plainTextRangeOperationsRejectUnsupportedStructuresWithoutWrite() {
+    // 区间内部的批注锚点不能跨越
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph("甲");
+      p.addComment("作者", "批注");
+      p.addRun("乙");
+      assertUnsupportedRangeWithoutWrite(p, 0, 2);
+    }
     // 超链接
     try (Document doc = Docx.create()) {
       Paragraph p = doc.addParagraph();
       p.addRun("前");
       p.addHyperlink("链", "https://example.com");
-      assertUnsupportedRangeBothWays(p, 0, 1);
+      assertUnsupportedRangeWithoutWrite(p, 0, 1);
     }
     // 图片
     try (Document doc = Docx.create()) {
       Paragraph p = doc.addParagraph();
       p.addRun("前");
       p.addImage(onePixelPng(), io.github.nondirectional.docx.core.api.image.ImageType.PNG, 1, 1);
-      assertUnsupportedRangeBothWays(p, 0, 1);
+      assertUnsupportedRangeWithoutWrite(p, 0, 1);
     }
     // 域
     try (Document doc = Docx.create()) {
       Paragraph p = doc.addParagraph();
       p.addSimpleField("PAGE");
       p.addRun("尾");
-      assertUnsupportedRangeBothWays(p, 0, 1);
+      assertUnsupportedRangeWithoutWrite(p, 0, 1);
     }
     // 既有 ins/del 修订标记
     try (Document doc = Docx.create()) {
@@ -461,7 +585,7 @@ class ParagraphTest {
       p.addRun("旧").replaceTracked("甲", "新");
       p.addRun("后");
       String before = p.raw().getCTP().xmlText();
-      assertUnsupportedRangeBothWays(p, 0, 1);
+      assertUnsupportedRangeWithoutWrite(p, 0, 1);
       assertThat(p.raw().getCTP().xmlText()).isEqualTo(before);
     }
     // rPrChange：目标含则拒绝；非目标带 rPrChange 而区间不越过它则允许且其 rPrChange 不变
@@ -472,7 +596,7 @@ class ParagraphTest {
       r0.bold();
       r0.commitStyleAsTracked("甲", beforeStyle);
       p.addRun("目标");
-      assertUnsupportedRangeBothWays(p, 0, 1);
+      assertUnsupportedRangeWithoutWrite(p, 0, 1);
       assertThat(doc.trackedChanges().list()).hasSize(1);
     }
 
@@ -491,11 +615,13 @@ class ParagraphTest {
     }
   }
 
-  private static void assertUnsupportedRangeBothWays(Paragraph p, int start, int end) {
+  private static void assertUnsupportedRangeWithoutWrite(Paragraph p, int start, int end) {
     String beforeXml = p.raw().getCTP().xmlText();
     assertThatThrownBy(() -> p.validateTextRange(start, end))
         .isInstanceOf(UnsupportedFeatureException.class);
     assertThatThrownBy(() -> p.replaceRange(start, end, "新"))
+        .isInstanceOf(UnsupportedFeatureException.class);
+    assertThatThrownBy(() -> p.deleteRange(start, end))
         .isInstanceOf(UnsupportedFeatureException.class);
     assertThat(p.raw().getCTP().xmlText()).isEqualTo(beforeXml);
   }

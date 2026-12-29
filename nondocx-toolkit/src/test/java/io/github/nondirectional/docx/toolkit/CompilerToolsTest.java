@@ -1854,6 +1854,99 @@ class CompilerToolsTest {
   }
 
   @Test
+  void deferredRowInvalidatesReadWithoutWritingAndCanBeRetried(@TempDir Path temp)
+      throws Exception {
+    Path path = temp.resolve("报价.docx");
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("报价");
+      doc.addTable().row(r -> r.cell("{{#items}}{{name}}").cell("{{qty}}"));
+      doc.save(path);
+    }
+    DocxToolkit tk = new DocxToolkit();
+    String id = ToolTestSupport.extractDocId(tk.session.openDocx(path.toString()));
+    try {
+      tk.compiler.readDocument(id, null);
+      assertThat(tk.session.sharedReferences().readSnapshot(id)).isNotNull();
+      ToolResultParser.Snapshot deferred =
+          ToolTestSupport.parse(
+              tk.compiler.fillTemplate(id, Map.of("items", "待确认", "name", "外层"), 1));
+      assertThat(deferred.success()).isTrue();
+      assertThat(deferred.message())
+          .contains("items", "表格[0]行[0]", "不是列表", "重新 fill_template")
+          .doesNotContain("待确认", "外层");
+      JsonNode data = MAPPER.readTree(deferred.dataText());
+      assertThat(data.get("writeApplied").asBoolean()).isFalse();
+      assertThat(data.get("warnings").get(0).asText()).contains("items");
+      assertThat(tk.session.compilerWriteCount(id)).isZero();
+      assertThat(tk.session.sharedReferences().readSnapshot(id)).isNull();
+      assertThat(tk.session.getDocument(id).tables().get(0).row(0).cell(0).text())
+          .isEqualTo("{{#items}}{{name}}");
+
+      Map<String, Object> complete =
+          Map.of("items", List.of(Map.of("name", "甲", "qty", 1), Map.of("name", "乙", "qty", 2)));
+      ToolResultParser.Snapshot retry =
+          ToolTestSupport.parse(tk.compiler.fillTemplate(id, complete, 1));
+      assertThat(retry.success()).isTrue();
+      assertThat(MAPPER.readTree(retry.dataText()).get("rowsExpanded").asInt()).isEqualTo(2);
+      assertThat(tk.session.compilerWriteCount(id)).isOne();
+      assertThat(tk.session.getDocument(id).tables().get(0).row(1).cell(0).text()).isEqualTo("乙");
+      assertThat(ToolTestSupport.parse(tk.compiler.fillTemplate(id, complete, 1)).success())
+          .isTrue();
+      assertThat(tk.session.compilerWriteCount(id)).isOne();
+    } finally {
+      tk.session.closeDocx(id);
+    }
+  }
+
+  @Test
+  void laterRowFailureRemovesCopiesButKeepsPreviousBatch(@TempDir Path temp) throws Exception {
+    Path path = temp.resolve("多行.docx");
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("{{title}}");
+      doc.addTable().row(r -> r.cell("{{#first}}{{.}}")).row(r -> r.cell("{{#last}}{{.}}"));
+      doc.save(path);
+    }
+    DocxToolkit tk = new DocxToolkit();
+    String id = ToolTestSupport.extractDocId(tk.session.openDocx(path.toString()));
+    try {
+      ToolResultParser.Snapshot prior =
+          ToolTestSupport.parse(tk.compiler.fillTemplate(id, Map.of("title", "报价"), 1));
+      assertThat(prior.success()).isTrue();
+      assertThat(prior.message()).contains("first", "重新 fill_template");
+      assertThat(tk.session.compilerWriteCount(id)).isOne();
+      tk.compiler.readDocument(id, null);
+      Document before = tk.session.getDocument(id);
+      Object failure =
+          new Object() {
+            @Override
+            public String toString() {
+              assertThat(before.tables().get(0).rows()).hasSize(3);
+              assertThat(before.tables().get(0).row(1).cell(0).text()).isEqualTo("乙");
+              throw new IllegalStateException("第二条模板行求值失败");
+            }
+          };
+      ToolResultParser.Snapshot rollback =
+          ToolTestSupport.parse(
+              tk.compiler.fillTemplate(
+                  id, Map.of("first", List.of("甲", "乙"), "last", List.of(failure)), 1));
+      assertThat(rollback.code()).isEqualTo(ToolResultCode.BATCH_ROLLED_BACK);
+      JsonNode data = MAPPER.readTree(rollback.dataText());
+      assertThat(data.get("generation").asLong()).isEqualTo(2);
+      assertThat(data.get("writeApplied").asBoolean()).isFalse();
+      assertThat(tk.session.compilerWriteCount(id)).isOne();
+      assertThat(tk.session.sharedReferences().readSnapshot(id)).isNull();
+      Document restored = tk.session.getDocument(id);
+      assertThat(restored).isNotSameAs(before);
+      assertThat(textsOf(restored)).containsExactly("报价");
+      assertThat(restored.tables().get(0).rows())
+          .extracting(row -> row.cell(0).text())
+          .containsExactly("{{#first}}{{.}}", "{{#last}}{{.}}");
+    } finally {
+      tk.session.closeDocx(id);
+    }
+  }
+
+  @Test
   void r3FillTemplateFailureRollsBackPartialWrites() throws Exception {
     DocxToolkit tk = new DocxToolkit();
     Map<String, Document> sessions = tk.session.sharedSessions();

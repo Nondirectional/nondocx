@@ -703,13 +703,14 @@ move-pair-live-crash 子任务(TODO #009,docs/11 §6.14)修复 tracked 手术后
 
 ---
 
-### N26 — 普通文本范围替换（`replaceRange`/`validateTextRange`）：直接子 run 映射、原位插入与局部缓存同步保 `RunRef`
+### N26 — 普通文本范围操作（`replaceRange`/`deleteRange`/`validateTextRange`）：直接子 run 映射、原位插入与局部缓存同步保 `RunRef`
 
-首期文本编辑保真为 `Paragraph` 新增普通（非修订）范围替换三接口，实现下沉 `internal/poi/ParagraphTextRanges`，公开签名零 POI 泄漏。toolkit `replace_text` 与外部 Java 调用共用这一层；Markdown 解析与行内标记叠加留在 toolkit。
+`Paragraph` 的普通（非修订）范围替换与第四期新增的删除接口，实现下沉 `internal/poi/ParagraphTextRanges`，公开签名零 POI 泄漏。toolkit `replace_text` 与外部 Java 调用共用这一层；Markdown 解析与行内标记叠加留在 toolkit。
 
 ##### 1. Signatures 与异常契约
 
 - `public void validateTextRange(int start, int end)`：纯只读预检，不写入、不缓存映射、不分配修订 ID；校验坐标与当前段落结构可映射性。不承诺后续 `raw()` 改动后仍有效。
+- `public Paragraph deleteRange(int start, int end)` 删除非空区间并返回原段落，不生成修订。单 run 部分删除原位拼接，跨 run 仅保留非空的前后缀，样式分别继承两端。完整删除允许零个新 run，仍须局部同步 `runs` 和 `iruns`，保留段落、段落属性、批注引用和范围外独立包装器。两个 `replaceRange` 重载仍拒绝空串。
 - `public Run replaceRange(int start, int end, String text)`：纯文字替换。命中完全落在一个普通 run 时原位改 `<w:t>` 并返回**该 run**（返回文本可含前后缀）；跨 run 时在原位置插入「前缀 + 新文字 run + 后缀」并返回新文字 run。
 - `public List<Run> replaceRange(int start, int end, List<String> texts)`：每个片段独占一个返回 run（返回顺序即阅读顺序），**即使单元素列表也隔开前后缀 run**（防止对返回 run 设样式污染邻文），不得简化为字符串重载。
 - 区间取当前 `text()` 的 UTF-16 半开区间 `[start, end)`，要求 `0 ≤ start < end ≤ text().length()` 且起止点不拆 Unicode 代理对；`text`/`texts` 非 `null`、非空、不含 `null`/空串元素。**先验全部入参与范围，再写任何节点**：非法参数/范围抛 `DocxOperationException`，不支持结构抛 `UnsupportedFeatureException`（均为中文消息：范围越界消息含 `[start,end)` 与当前文本长度，参数与结构消息指明具体参数或结构原因；运行期意外失败包装为 `DocxOperationException` 时把底层异常放进 `getCause()`）。写入前重新映射当前范围（不锁定 `raw()` 后续改动）。
@@ -717,7 +718,7 @@ move-pair-live-crash 子任务(TODO #009,docs/11 §6.14)修复 tracked 手术后
 ##### 2. 样式、顺序与批注边界规则
 
 - 每处新文字与跨 run 前缀继承**命中起点（首个被消费 run）完整 `CTRPr` 深拷贝**；跨 run 后缀用**末个被消费源 run 的完整 `CTRPr`**；List 重载每个片段各自 `copy()` 一份 `rPr`（前片加粗不传染后片）。首尾空白 `xml:space="preserve"`。
-- 范围外独立 run 的 XML `<w:r>` 与 `XWPFRun` 包装实例都不变（`ElementResolver` 以 `XWPFRun` 对象身份 `==` 解析 `RunRef`，见下）。被拆分/移除的目标 run 需用返回 run。
+- 范围外独立 run 的 XML `<w:r>` 与 `XWPFRun` 包装实例都不变（`ElementResolver` 以 `XWPFRun` 对象身份 `==` 解析 `RunRef`，见下）。被拆分或移除的目标 run 需重新取得。
 - **按段保守拒绝**（即使目标在超链接旁）：含 `w:hyperlink`、图片 drawing/pict、域（fldChar/instrText/fldSimple）、SDT、既有 `w:ins`/`w:del`/`moveFrom`/`moveTo` 修订标记或其它非白名单 CTP 直接子节点的段落，以及 `getIRuns()` 含非直接子 `<w:r>` 包装或 `XWPFHyperlinkRun`/`XWPFSDT` 的情况，均抛 `UnsupportedFeatureException`。
 - **按段普通 run 纯度限制（先于区间相交判断）**：段落中任何非零宽批注引用 run 的普通 `<w:r>` 只要含 `rPr`/`t` 以外子节点（如 `w:tab`、`w:br`）即抛 `UnsupportedFeatureException`（即使该 run 不在目标区间内也保守按段拒绝，零写入）。
 - **按目标区间拒绝**：命中带 `rPrChange` 的 run（非目标区间的 `rPrChange` run 不复制也不拒绝，保留原修订），或目标区间跨越 `commentRangeStart`/`commentRangeEnd` 内部锚点（`start < markerOffset < end`）。
@@ -784,6 +785,15 @@ This keeps the abstraction honest. "Not supported" is a valid, explicit answer.
 - **移动异常必须区分“已知未替换”与“结果未知”**：移动前故障与 `AtomicMoveNotSupportedException` / `MoveNotAppliedException` 抛普通 `DocxIOException`；移动调用抛其他异常且无法确认目标状态时抛 `DocxSaveUncertainException`（`DocxIOException` 子类）。测试须包含模拟移动已生效后抛错：断言绝不回写旧内存、绝不删除目标。
 - **POI 5.2.5 写包吞流异常陷阱**：`XWPFDocument.write(OutputStream)` 底层 `ZipContentTypeManager` 可能捕获部分流 `IOException` 仅打日志后继续，后续 `OpenXML4JException`/`OpenXML4JRuntimeException` 包装还可能丢失原始 cause。`AtomicPathSave` 用 `TrackingOutputStream` 记录首次流 `IOException`：POI 吞错返回或抛出无 cause 包装异常时主动补抛原始异常作为主 `cause`，保证写失败必被拦截且 `getCause()` 指向首次 IO 故障。
 - **会话单批恢复只在失败时换实例**：`CompilerTools` 的 `editDocument`/`fillTemplate` 正式写入前经内存 `save(OutputStream) → Docx.open(InputStream)` 预开备用 `Document`（不创建磁盘临时文件、不注册新句柄），业务成功时仍在原 `Document.raw()` 上工作并关闭备用件（不换代、不清 `RunRef`，只清位置读取快照）；业务执行期失败时才通过 `replaceSessionDocument` 换入备用件并关闭原污染树（句柄不变、`generation` +1、旧位置快照与 resolver 失效）。因此恢复后调用方旧的 `Document`/`Paragraph`/`Run`/`raw()` 包装对象不可再用，必须重新从 `session.getDocument(docId)` / `session.getElementResolver(docId)` 获取。生产包装类仍遵守 Rule 1 不子类化 `XWPF*`（测试中故障注入的 `XWPFDocument` 子类仅用于模拟异常）。
+
+### N29 — 普通段落删除与表格重复行的结构检查
+
+**局部文字可编辑并不证明整段或整行可移除。** N26 可以保留整段批注锚点，删除标记段却会丢掉锚点、段落标记修订或分节属性。`PlainTextStructures.validateRemovable` 检查整个段落子树。只填普通字段时，`validateUnrevisedContext` 补查所属段、格与行的属性修订，段内范围校验仍按 N26。
+
+- `Row.validateRepeatable()` 逐层检查真实行、单元格、所有段落和属性树。支持空段、多段、普通文本和常用直接格式。批注、链接、域、图片、修订、内容控件、嵌套表格、纵向合并和未支持的节点应抛 `UnsupportedFeatureException`。检查失败不能插行或移除源行。意外读取或复制错误向上报告，不能当作数据不足。
+- `Table.copyRepeatableRowTo(source, target)` 复用 `copyRowTo` 的树内行和影子行同步机制。先校验源行，再深拷贝并仅去除副本段落的 `w14:paraId`，随后插入。保留源行标识、其他行及新行样式，原 `copyRowTo` 的通用复制语义不变。用返回行继续编辑，保存重开核对，避免出现内存已改但落盘仍是原文的情况。
+- **同时检查真实文字与活视图**。N14 的新插入文字可能不在 POI 缓存中。接受插入后，XML 可能已经是普通 run，活视图仍漏读。只检查缓存里看得见的字段会误删模板行。`ParagraphTextSnapshots.read` 按段读取实际正文，跳过已删除的文字、移出文字、嵌套表格和文本框，保留可撤销删除的行与格中的普通文字。快照只用于检查，不能把它的偏移用于活视图写入。
+- **验证方式**。`TableTest` 检查不含字段的格、属性修订、段落标识、未知结构和重开。`TemplateFillerTest` 先在活文档上插入修订，分别测试未接受、接受后未重开、再标记格删除。断言整行不误填且可补交。撤销格删除必须调用 `rejectCell(id)` 并确认修订消失，`rejectAll()` 只处理文本和移动。
 
 ---
 

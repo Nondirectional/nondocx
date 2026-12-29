@@ -179,6 +179,35 @@ class SurfaceSwitchTest {
   }
 
   @Test
+  void slimTemplateResultKeepsFirstRetryHintAfterEmptyListDeletion() {
+    try (Document doc = Docx.create()) {
+      doc.addTable().row(r -> r.cell("{{#empty}}")).row(r -> r.cell("{{#items}}{{qty}}"));
+      CompilerTools api =
+          new CompilerTools(
+              new HashMap<>(Map.of("doc-1", doc)),
+              new AtomicInteger(),
+              new ReferenceContext(),
+              new HashMap<>(Map.of("doc-1", 1L)),
+              new DocxToolkit().qualityCheck);
+      String raw =
+          api.fillTemplate(
+              "doc-1",
+              Map.of(
+                  "empty", List.of(), "items", List.of(Map.of("qty", 1), Map.of("name", "不可回显"))),
+              1);
+      String slim = AgentBridge.slimWriteResult("fill_template", raw);
+      assertTrue(slim.startsWith("✓"), slim);
+      assertTrue(slim.contains("items") && slim.contains("元素[1]") && slim.contains("qty"), slim);
+      assertTrue(slim.contains("重新 fill_template"), slim);
+      assertFalse(slim.contains("不可回显"), slim);
+      String deleted = api.fillTemplate("doc-1", Map.of("items", List.of()), 1);
+      assertFalse(
+          AgentBridge.slimWriteResult("fill_template", deleted).contains("重新 fill_template"));
+      assertTrue(doc.tables().get(0).rows().isEmpty());
+    }
+  }
+
+  @Test
   void slimWriteResultKeepsStaleFailureItemNoWriteAndRecovery() throws Exception {
     try (Document doc = Docx.create()) {
       doc.addParagraph("甲");

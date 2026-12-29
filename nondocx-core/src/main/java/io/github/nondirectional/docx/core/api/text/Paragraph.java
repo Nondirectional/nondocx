@@ -675,7 +675,7 @@ public final class Paragraph implements BodyElement {
     throw new IllegalStateException("tracked replacement 的删除修订在切片后找不到（不应发生）");
   }
 
-  // ---------- 首期：普通文本范围验证与原位局部写回 ----------
+  // ---------- 普通文本范围验证与原位局部写回 ----------
 
   /**
    * 只读校验普通文本范围 {@code [start, end)}（UTF-16 半开区间，基于当前 {@link #text()}）。
@@ -697,6 +697,23 @@ public final class Paragraph implements BodyElement {
   }
 
   /**
+   * 删除当前 {@link #text()} 中的 UTF-16 半开区间 {@code [start, end)}，不产生修订。
+   *
+   * <p>范围与结构约束同 {@link #validateTextRange(int, int)}。单个 run 内部分删除时原位拼接前后文字；跨 run
+   * 时两侧剩余文字分别保留原有字符属性。范围外独立 run 的引用保持有效。删除全部正文后仍保留段落、段落属性与批注锚点。
+   *
+   * @param start 范围起点（含）
+   * @param end 范围终点（不含）
+   * @return 当前段落
+   * @throws DocxOperationException 如果范围越界、为空、拆开 Unicode 代理对或底层写入失败
+   * @throws UnsupportedFeatureException 如果段落或目标结构不支持安全映射与切片
+   */
+  public Paragraph deleteRange(int start, int end) {
+    ParagraphTextRanges.delete(delegate, start, end);
+    return this;
+  }
+
+  /**
    * 普通文本范围替换（纯文字，不解析 Markdown 标记）。
    *
    * <p>使用当前 {@link #text()} 的 UTF-16 半开区间 {@code [start, end)}。命中完全落在一个普通 run 内时原位修改该 run
@@ -709,7 +726,7 @@ public final class Paragraph implements BodyElement {
    *
    * @param start 范围起点（含）
    * @param end 范围终点（不含）
-   * @param text 替换后的非空纯文本（不能为 {@code null} 或空串）
+   * @param text 替换后的非空纯文本（不能为 {@code null} 或空串，纯删除请用 {@link #deleteRange(int, int)}）
    * @return 承载结果的活 {@link Run}（跨 run 时承载新文字片段）
    * @throws DocxOperationException 如果参数、范围非法或底层写入失败
    * @throws UnsupportedFeatureException 如果段落或目标结构不支持安全映射与切片

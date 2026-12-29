@@ -23,7 +23,7 @@ import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTText;
  *
  * <p>普通文本范围（{@code [start, end)}，UTF-16 半开区间）的只读映射校验与原位局部写回。
  *
- * <p><b>为什么独立于 tracked 范围删除：</b>普通替换不能重建整段或整树复制 run——范围外独立 run 的 {@code XWPFRun} 包装实例必须保持（{@code
+ * <p><b>为什么独立于 tracked 范围删除：</b>普通替换和删除不能重建整段或整树复制 run——范围外独立 run 的 {@code XWPFRun} 包装实例必须保持（{@code
  * RunRef} 按对象身份解析），被命中 run 拆出的前后缀与片段各自持有独立深拷贝的 {@code rPr}。本类只在内存映射与 XML 节点上操作，不缓存任何段落状态，也不产生修订 ID。
  */
 public final class ParagraphTextRanges {
@@ -38,52 +38,28 @@ public final class ParagraphTextRanges {
     map(paragraph, start, end);
   }
 
+  /** 删除普通文字，不生成替换片段或修订。 */
+  public static void delete(XWPFParagraph paragraph, int start, int end) {
+    edit(paragraph, start, end, List.of(), false);
+  }
+
   /** 纯文字普通范围替换：命中完全落在一个普通 run 时原位改文字并返回该 run；跨 run 时在原位置写入「前缀 + 新文字 + 后缀」并返回承载新文字的 run。 */
   public static Run replacePlain(XWPFParagraph paragraph, int start, int end, String text) {
     requireText(text, "text");
-    try {
-      Mapping m = map(paragraph, start, end);
-      int firstIndex = m.consumedIndices.get(0);
-      int lastIndex = m.consumedIndices.get(m.consumedIndices.size() - 1);
-      String prefix = prefixOf(m, firstIndex, start);
-      String suffix = suffixOf(m, lastIndex, end);
-
-      if (m.consumedIndices.size() == 1) {
-        CTR ctr = m.plainCtrs.get(firstIndex);
-        // 单 run 原位改 w:t：保留同一 XWPFRun 实例与完整 rPr，前后缀与新文字共享原 run 样式。
-        for (int i = ctr.sizeOfTArray() - 1; i >= 0; i--) {
-          ctr.removeT(i);
-        }
-        setTextValue(ctr.addNewT(), prefix + text + suffix);
-        XWPFRun cached = findIrunWrapper(paragraph, ctr);
-        return new Run(cached != null ? cached : new XWPFRun(ctr, paragraph));
-      }
-
-      CTRPr rprFirst = copyRpr(m.plainCtrs.get(firstIndex));
-      CTRPr rprLast = copyRpr(m.plainCtrs.get(lastIndex));
-      List<NodeSpec> specs = new ArrayList<>();
-      if (!prefix.isEmpty()) {
-        specs.add(new NodeSpec(prefix, rprFirst));
-      }
-      int pieceSlot = specs.size();
-      specs.add(new NodeSpec(text, rprFirst));
-      if (!suffix.isEmpty()) {
-        specs.add(new NodeSpec(suffix, rprLast));
-      }
-      List<XWPFRun> wrappers = writeSpan(paragraph, m, specs);
-      return new Run(wrappers.get(pieceSlot));
-    } catch (DocxException e) {
-      throw e;
-    } catch (RuntimeException e) {
-      throw new DocxOperationException(
-          "普通文本范围替换失败", "[" + start + "," + end + ") " + e.getMessage(), e);
-    }
+    return edit(paragraph, start, end, List.of(text), false).get(0);
   }
 
   /** 多片段普通范围替换：每个输入片段独占一个新 run（即使只有一个片段也隔开前后缀），返回顺序即阅读顺序；所有片段继承命中起点 run 的完整 {@code rPr}。 */
   public static List<Run> replacePieces(
       XWPFParagraph paragraph, int start, int end, List<String> texts) {
     requireTexts(texts);
+    return edit(paragraph, start, end, texts, true);
+  }
+
+  /** 仅内部用空片段列表表示删除。列表替换即使只有一个片段也必须隔开前后缀。 */
+  private static List<Run> edit(
+      XWPFParagraph paragraph, int start, int end, List<String> texts, boolean isolatePieces) {
+    boolean deleting = texts.isEmpty();
     try {
       Mapping m = map(paragraph, start, end);
       int firstIndex = m.consumedIndices.get(0);
@@ -91,8 +67,26 @@ public final class ParagraphTextRanges {
       String prefix = prefixOf(m, firstIndex, start);
       String suffix = suffixOf(m, lastIndex, end);
 
+      if (deleting && prefix.isEmpty() && suffix.isEmpty()) {
+        // 完整删除不留空 run，两个缓存也要同步移除被消费的 run。
+        writeSpan(paragraph, m, List.of());
+        return List.of();
+      }
+      if (!isolatePieces && firstIndex == lastIndex) {
+        // 单 run 部分删除或纯文字替换原位改 w:t，保留 XWPFRun 实例与完整 rPr。
+        CTR ctr = m.plainCtrs.get(firstIndex);
+        for (int i = ctr.sizeOfTArray() - 1; i >= 0; i--) {
+          ctr.removeT(i);
+        }
+        setTextValue(ctr.addNewT(), prefix + (deleting ? "" : texts.get(0)) + suffix);
+        if (deleting) {
+          return List.of();
+        }
+        XWPFRun cached = findIrunWrapper(paragraph, ctr);
+        return List.of(new Run(cached != null ? cached : new XWPFRun(ctr, paragraph)));
+      }
+
       CTRPr rprFirst = copyRpr(m.plainCtrs.get(firstIndex));
-      CTRPr rprLast = copyRpr(m.plainCtrs.get(lastIndex));
       List<NodeSpec> specs = new ArrayList<>();
       if (!prefix.isEmpty()) {
         specs.add(new NodeSpec(prefix, rprFirst));
@@ -103,7 +97,7 @@ public final class ParagraphTextRanges {
         specs.add(new NodeSpec(piece, rprFirst));
       }
       if (!suffix.isEmpty()) {
-        specs.add(new NodeSpec(suffix, rprLast));
+        specs.add(new NodeSpec(suffix, copyRpr(m.plainCtrs.get(lastIndex))));
       }
 
       List<XWPFRun> wrappers = writeSpan(paragraph, m, specs);
@@ -116,7 +110,9 @@ public final class ParagraphTextRanges {
       throw e;
     } catch (RuntimeException e) {
       throw new DocxOperationException(
-          "普通文本范围替换失败", "[" + start + "," + end + ") " + e.getMessage(), e);
+          deleting ? "普通文本范围删除失败" : "普通文本范围替换失败",
+          "[" + start + "," + end + ") " + e.getMessage(),
+          e);
     }
   }
 
@@ -252,7 +248,7 @@ public final class ParagraphTextRanges {
     }
 
     if (!paragraphText.contentEquals(joined)) {
-      throw new UnsupportedFeatureException("段落文本无法一一映射到普通文本 run（可能含图片、域、隐藏文本或未建模内联内容），拒绝执行普通范围替换");
+      throw new UnsupportedFeatureException("段落文本无法一一映射到普通文本 run（可能含图片、域、隐藏文本或未建模内联内容），拒绝执行普通范围操作");
     }
 
     // 缓存一致性核对：iruns 只能包含本段直接子 <w:r> 的普通 XWPFRun（不能是超链接 run、SDT 或修订包装内 run）。
@@ -371,7 +367,7 @@ public final class ParagraphTextRanges {
       throw new DocxOperationException(name + " 不能为 null", "paragraph");
     }
     if (text.isEmpty()) {
-      throw new DocxOperationException(name + " 不能为空串（纯删除请用 deleteTrackedRange）", "paragraph");
+      throw new DocxOperationException(name + " 不能为空串（纯删除请用 deleteRange）", "paragraph");
     }
   }
 

@@ -1,5 +1,8 @@
 package io.github.nondirectional.docx.core.api.table;
 
+import io.github.nondirectional.docx.core.api.exception.DocxOperationException;
+import io.github.nondirectional.docx.core.api.exception.UnsupportedFeatureException;
+import io.github.nondirectional.docx.core.internal.poi.PlainTextStructures;
 import io.github.nondirectional.docx.core.internal.poi.RowNodes;
 import io.github.nondirectional.docx.core.internal.util.Objects;
 import java.util.AbstractList;
@@ -184,6 +187,25 @@ public final class Row {
    */
   public boolean cantSplit() {
     return RowNodes.readCantSplit(delegate.getCtRow());
+  }
+
+  /**
+   * 只读检查整行能否作为普通文本行重复或移除，包括未参与填值的单元格和段落。
+   *
+   * <p>支持空段、多段、混合文字格式、行属性和单元格样式。含有修订、批注、书签、域、图片、超链接、内容控件、嵌套表格或纵向合并等结构时拒绝操作。
+   *
+   * @throws UnsupportedFeatureException 如果存在不支持的结构
+   * @throws DocxOperationException 如果读取行结构失败
+   * @see Table#copyRepeatableRowTo(int, int)
+   */
+  public void validateRepeatable() {
+    try {
+      PlainTextStructures.validate(delegate.getCtRow());
+    } catch (UnsupportedFeatureException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      throw new DocxOperationException("检查重复行结构失败", "表格行", e);
+    }
   }
 
   /**
