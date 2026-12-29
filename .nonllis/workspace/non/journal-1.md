@@ -68,3 +68,20 @@
 - 记录　dispatch 统计：worker 派发共 6 次（Wave 1 新派 4 个并行 worker，Wave 2 resumeFrom 续跑 2 个 worker 实现 B1/B2/C2 与 E1–E4），reviewer 新上下文派发共 2 次（每轮均独立复核通过）
 - 待办　后续维护可顺手将 research/cost-measurement.md §4.1 长轮堆增长区间文字 0.09–0.16 MiB 与同节表格最大值统一为 0.09–0.17 MiB（第二轮复审 P3 纯文字笔误，复审员明确不影响原候选提交与验收）
 - 待办　如需桌面/模型端额外确信，可在具备 JDK 17、Word/WPS、OnlyOffice Document Server 与真实模型 API 的环境单独授权补做客户端渲染与端到端模型评测
+
+
+## Session 4: 第四期 · 模板填充保真与表格重试
+<!-- nonllis:session 4 -->
+
+- **Date**: 2026-12-29 · **Task**: 12-29-docx-template-fidelity · **Branch**: `main`
+- 摘要　第四期完成按范围保真填值、表格整行预检与补交重试，保护修订和未同步文字，保留工具恢复和写入计数契约。
+- 提交　`4b8968d551435db2cc91efae0495d564ce16ec5e` feat(core,toolkit): 第四期模板填充保真与表格重试
+- 验证　在 JDK 21 主检出与 JDK 11 暂存树独立副本执行 mvn -B -ntp verify，各 1070 项通过，0 失败、0 错误、0 跳过，Spotless 通过。
+- 验证　Maven Surefire 按 PRD 切片 2 至 7 定向执行，分别通过 52、61、66、103、61、27 项测试，全部通过。
+- 验证　JShell 重放 T1–T5 与修订反例通过。两个 EvalTasks 模板保存重开 7 项断言通过。LibreOffice 24.2.7.2 headless 导出 PDF，经 pdftotext -layout 核对内容通过。
+- 验证　git diff --check、git diff --cached --check 及候选 23 份文件逐一核对通过。
+- 复核　independent review (/root/review_delivery (249d029e2465359b5aaa3ddfc7d604f8342d2cca), /root/review_combined (d75e5bd6d49992ba712dc32f4d7510a31e206b74)): 独立评审核对 23 个文件的范围删除、行复制、修订保护、重试与批次恢复、回执计数、测试证据、指南规范和任务材料，验收 A1、A2、B1、B2、C、D 全部通过。工作提交树与评审候选一致。
+- 记录　按段倒序局部写入，整行扫描与所有元素数据预检先于复制。控制标记检查同时读取 XML 和活视图，真实撤销单元格删除使用 rejectCell(id)。保留已有工作区迁移差异。
+- 记录　派发只读调研 2 个线程、实施 3 个线程（含 3 次原线程补充）、独立评审 9 个新线程。获批后实施与评审约 42 分钟。前 7 轮缺陷均已复现修复并重新验证，代码及完整候选分别通过独立评审。实际模型及推理等级未确认。
+- 记录　旧实现 37 项中 24 项失败，后续新增 28 项反例均由红转绿。
+- 待办　未验证 Word、WPS、OnlyOffice、真实模型、像素级版式以及未进入普通段落视图的内容控件内逐字段提示。第五期另行评估。
