@@ -14,6 +14,7 @@ import io.github.nondirectional.docx.core.api.style.ListKind;
 import io.github.nondirectional.docx.core.api.style.Shading;
 import io.github.nondirectional.docx.core.internal.poi.Mappers;
 import io.github.nondirectional.docx.core.internal.poi.Numbering;
+import io.github.nondirectional.docx.core.internal.poi.ParagraphTextRanges;
 import io.github.nondirectional.docx.core.internal.poi.Pictures;
 import io.github.nondirectional.docx.core.internal.poi.ShadingNodes;
 import io.github.nondirectional.docx.core.internal.util.Objects;
@@ -377,8 +378,9 @@ public final class Paragraph implements BodyElement {
   /**
    * 将本段落中一个已有的 run 显式标记为 tracked deletion(删除),并返回 {@code this}。
    *
-   * <p>目标 run 从「普通正文 run」迁入 {@code <w:del>} 修订节点(其 {@code <w:t>} 转为 {@code
-   * <w:delText>}),成为被追踪的删除内容。该修订随后可被 {@code doc.trackedChanges().list()} 读回。
+   * <p>目标 run 在<strong>原所在位置</strong>被迁入 {@code <w:del>} 修订节点(其每个 {@code <w:t>} 原地改为 {@code
+   * <w:delText>},保留多个文本节点与 {@code w:tab} 的相对顺序及 {@code xml:space}),形成 {@code r(前) → del(r) → r(后)}
+   * 结构,不会挪到段末。该修订随后可被 {@code doc.trackedChanges().list()} 读回。
    *
    * <p>本方法<b>不返回</b>原 {@link Run}:迁入 deletion 语义路径后,原 run 已不再是稳定的「普通正文 live
    * wrapper」,继续暴露它会制造误导。要继续在段落上操作,用返回的 {@code this} 链式调用。
@@ -433,24 +435,10 @@ public final class Paragraph implements BodyElement {
     rejectSurrogateBoundary(paragraphText, start, "start");
     rejectSurrogateBoundary(paragraphText, end, "end");
     try {
-      requirePlainTextInlineElements();
-
-      List<XWPFRun> runs = delegate.getRuns();
-      List<String> runTexts = new ArrayList<>(runs.size());
-      List<Integer> runStarts = new ArrayList<>(runs.size());
-      StringBuilder joined = new StringBuilder();
-      for (XWPFRun run : runs) {
-        String runText = run.text();
-        if (runText == null) {
-          runText = "";
-        }
-        runStarts.add(joined.length());
-        runTexts.add(runText);
-        joined.append(runText);
-      }
-      if (!paragraphText.equals(joined.toString())) {
-        throw new UnsupportedFeatureException("段落文本无法安全映射到普通 run，暂不支持跨越超链接、图片、域或其他未建模内联内容");
-      }
+      DirectRunSpan mapping = mapDirectPlainRuns(paragraphText);
+      List<XWPFRun> runs = mapping.runs;
+      List<String> runTexts = mapping.runTexts;
+      List<Integer> runStarts = mapping.runStarts;
 
       // 先完整校验所有将被切片的 run，保证任一目标不支持时本次 edit 不会留下半成品。
       for (int i = 0; i < runs.size(); i++) {
@@ -459,13 +447,14 @@ public final class Paragraph implements BodyElement {
         if (Math.max(start, runStart) < Math.min(end, runEnd)) {
           io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.validateDeletionSlice(
               runs.get(i).getCTR());
+          requireNoRPrChange(runs.get(i).getCTR());
         }
       }
 
       // 在 detached CTP 副本上完成 XmlCursor 手术，再一次性 set 回原 CTP，避免 moveXml 让 live Paragraph wrapper 失效。
       org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP working =
           (org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP) delegate.getCTP().copy();
-      if (working.sizeOfRArray() != runs.size()) {
+      if (working.sizeOfRArray() != mapping.totalDirectRCount) {
         throw new UnsupportedFeatureException("段落 run 结构在范围删除前后无法稳定映射");
       }
       java.math.BigInteger revisionId =
@@ -483,7 +472,7 @@ public final class Paragraph implements BodyElement {
         }
         io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.addDeletionSlice(
             working,
-            working.getRArray(i),
+            working.getRArray(mapping.directRIndices.get(i)),
             sliceStart - runStart,
             sliceEnd - runStart,
             author,
@@ -569,24 +558,10 @@ public final class Paragraph implements BodyElement {
     rejectSurrogateBoundary(paragraphText, start, "start");
     rejectSurrogateBoundary(paragraphText, end, "end");
     try {
-      requirePlainTextInlineElements();
-
-      List<XWPFRun> runs = delegate.getRuns();
-      List<String> runTexts = new ArrayList<>(runs.size());
-      List<Integer> runStarts = new ArrayList<>(runs.size());
-      StringBuilder joined = new StringBuilder();
-      for (XWPFRun run : runs) {
-        String runText = run.text();
-        if (runText == null) {
-          runText = "";
-        }
-        runStarts.add(joined.length());
-        runTexts.add(runText);
-        joined.append(runText);
-      }
-      if (!paragraphText.equals(joined.toString())) {
-        throw new UnsupportedFeatureException("段落文本无法安全映射到普通 run，暂不支持跨越超链接、图片、域或其他未建模内联内容");
-      }
+      DirectRunSpan mapping = mapDirectPlainRuns(paragraphText);
+      List<XWPFRun> runs = mapping.runs;
+      List<String> runTexts = mapping.runTexts;
+      List<Integer> runStarts = mapping.runStarts;
 
       // 先完整校验所有将被切片的 run，并定位「范围内首个 run」作为新文本的样式来源。
       int styleSourceIndex = -1;
@@ -596,6 +571,7 @@ public final class Paragraph implements BodyElement {
         if (Math.max(start, runStart) < Math.min(end, runEnd)) {
           io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.validateDeletionSlice(
               runs.get(i).getCTR());
+          requireNoRPrChange(runs.get(i).getCTR());
           if (styleSourceIndex < 0) {
             styleSourceIndex = i;
           }
@@ -608,7 +584,7 @@ public final class Paragraph implements BodyElement {
 
       org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP working =
           (org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP) delegate.getCTP().copy();
-      if (working.sizeOfRArray() != runs.size()) {
+      if (working.sizeOfRArray() != mapping.totalDirectRCount) {
         throw new UnsupportedFeatureException("段落 run 结构在范围替换前后无法稳定映射");
       }
       java.math.BigInteger revisionId =
@@ -630,7 +606,7 @@ public final class Paragraph implements BodyElement {
         }
         io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.addDeletionSlice(
             working,
-            working.getRArray(i),
+            working.getRArray(mapping.directRIndices.get(i)),
             sliceStart - runStart,
             sliceEnd - runStart,
             author,
@@ -699,19 +675,194 @@ public final class Paragraph implements BodyElement {
     throw new IllegalStateException("tracked replacement 的删除修订在切片后找不到（不应发生）");
   }
 
-  /** 校验段落只含可安全参与普通文本范围映射的 inline 元素。 */
+  // ---------- 首期：普通文本范围验证与原位局部写回 ----------
+
+  /**
+   * 只读校验普通文本范围 {@code [start, end)}（UTF-16 半开区间，基于当前 {@link #text()}）。
+   *
+   * <p>要求 {@code 0 ≤ start < end ≤ text().length()}，且 {@code start}、{@code end} 均不落在 Unicode
+   * 代理对中间；允许首尾空白。 本方法不写入文档、不缓存映射、不分配修订 ID。
+   *
+   * <p>段落含超链接、图片、域、SDT 或既有 {@code w:ins}/{@code w:del} 修订标记时按段拒绝；目标区间跨越批注锚点边界或命中带 {@code
+   * w:rPrChange} 的 run 时同样拒绝。仅含整段批注锚点（{@code commentRangeStart}/{@code commentRangeEnd}）和纯 {@code
+   * w:commentReference} 零宽引用 run 的普通段落支持。
+   *
+   * @param start 范围起点（含）
+   * @param end 范围终点（不含）
+   * @throws DocxOperationException 如果范围越界、为空区间或拆开 Unicode 代理对
+   * @throws UnsupportedFeatureException 如果段落或目标结构不支持安全映射与切片
+   */
+  public void validateTextRange(int start, int end) {
+    ParagraphTextRanges.validate(delegate, start, end);
+  }
+
+  /**
+   * 普通文本范围替换（纯文字，不解析 Markdown 标记）。
+   *
+   * <p>使用当前 {@link #text()} 的 UTF-16 半开区间 {@code [start, end)}。命中完全落在一个普通 run 内时原位修改该 run
+   * 的文本并返回它（返回值可能包含未命中的前后缀）； 跨 run 时按各被命中 run 原位替换为新文字 run 并返回承载新文字的 run。范围外独立 run 的底层 {@code
+   * XWPFRun} 实例保持不变（其 {@code RunRef} 仍可解析读写）。
+   *
+   * <p>新文字与跨 run 前缀继承命中起点 run 的完整 {@code w:rPr}（含 eastAsia 字体槽），跨 run 后缀保留末个源 run 的完整 {@code
+   * rPr}；首尾空白自动写 {@code xml:space="preserve"}。 校验与 {@link #validateTextRange(int, int)}
+   * 一致，实际写入前重新检查当前范围；任何校验失败均在写入前抛出。
+   *
+   * @param start 范围起点（含）
+   * @param end 范围终点（不含）
+   * @param text 替换后的非空纯文本（不能为 {@code null} 或空串）
+   * @return 承载结果的活 {@link Run}（跨 run 时承载新文字片段）
+   * @throws DocxOperationException 如果参数、范围非法或底层写入失败
+   * @throws UnsupportedFeatureException 如果段落或目标结构不支持安全映射与切片
+   */
+  public Run replaceRange(int start, int end, String text) {
+    return ParagraphTextRanges.replacePlain(delegate, start, end, text);
+  }
+
+  /**
+   * 普通文本范围替换为多片段（每个输入片段独占一个新 run）。
+   *
+   * <p>每个片段独占一个返回 run，返回顺序即阅读顺序；<b>即使只有一个片段也会隔开前缀和后缀 run</b>，调用方随后对某个返回 run 加粗/设样式不会影响相邻文字。
+   * 所有新片段各持有一份命中起点 run 完整 {@code w:rPr} 的独立深拷贝；前缀用首个命中 run 样式，后缀保留末个源 run 样式。
+   *
+   * <p>与 {@link #replaceRange(int, int, String)} 不同，单元素列表不会简化为字符串路径。
+   *
+   * @param start 范围起点（含）
+   * @param end 范围终点（不含）
+   * @param texts 非空列表，每个元素为非空非 {@code null} 字符串
+   * @return 与 {@code texts} 一一对应的活 {@link Run} 列表（只读列表视图，元素为活对象）
+   * @throws DocxOperationException 如果参数、范围非法（含空列表、空串或 null 元素）或底层写入失败
+   * @throws UnsupportedFeatureException 如果段落或目标结构不支持安全映射与切片
+   */
+  public List<Run> replaceRange(int start, int end, List<String> texts) {
+    return ParagraphTextRanges.replacePieces(delegate, start, end, texts);
+  }
+
+  /** 校验段落只含可安全参与 tracked 范围映射的 inline 元素（零宽批注引用 run 作为结构保留）。 */
   private void requirePlainTextInlineElements() {
+    org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP ctp = delegate.getCTP();
     for (IRunElement element : delegate.getIRuns()) {
       if (!(element instanceof XWPFRun) || element instanceof XWPFHyperlinkRun) {
         throw new UnsupportedFeatureException("tracked deletion 暂只支持正文普通 run，不支持超链接、图片、域或其他内联元素");
       }
       XWPFRun run = (XWPFRun) element;
-      if (run.getCTR().sizeOfInstrTextArray() > 0 || run.getCTR().sizeOfFldCharArray() > 0) {
+      org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR ctr = run.getCTR();
+      if (ParagraphTextRanges.isPureCommentReferenceRun(ctr)) {
+        continue;
+      }
+      if (!isDirectChildRun(ctp, ctr)) {
+        throw new UnsupportedFeatureException("段落 run 视图含修订包装内的文本，暂不支持普通文本范围切片");
+      }
+      if (ctr.sizeOfInstrTextArray() > 0 || ctr.sizeOfFldCharArray() > 0) {
         throw new UnsupportedFeatureException("tracked deletion 暂不支持域或其他字段 run");
       }
       if (!run.getEmbeddedPictures().isEmpty()) {
         throw new UnsupportedFeatureException("tracked deletion 暂不支持包含图片的 run");
       }
+    }
+    // 同时核对 XML 直接子结构中的超链接/简单域/SDT（不依赖缓存口径）。
+    org.apache.xmlbeans.XmlCursor cur = ctp.newCursor();
+    try {
+      if (cur.toFirstChild()) {
+        do {
+          if (cur.getName() == null) {
+            continue;
+          }
+          String local = cur.getName().getLocalPart();
+          if ("hyperlink".equals(local) || "fldSimple".equals(local) || "sdt".equals(local)) {
+            throw new UnsupportedFeatureException("段落含 <w:" + local + "> 结构，暂不支持普通 run 范围切片");
+          }
+        } while (cur.toNextSibling());
+      }
+    } finally {
+      cur.dispose();
+    }
+  }
+
+  private static boolean isDirectChildRun(
+      org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP ctp,
+      org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR target) {
+    for (org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR r : ctp.getRList()) {
+      if (r == target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void requireNoRPrChange(
+      org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR ctr) {
+    CTRPr rpr = ctr.getRPr();
+    if (rpr != null && rpr.isSetRPrChange()) {
+      throw new UnsupportedFeatureException("目标 run 含既有格式修订 w:rPrChange，范围切片会复制历史修订 ID，拒绝执行");
+    }
+  }
+
+  /**
+   * 按 XML 直接子 {@code <w:r>} 顺序构建 tracked 范围映射（跳过零宽 commentReference run），返回每项在 CTP {@code r}
+   * 数组中的真实下标。
+   */
+  private DirectRunSpan mapDirectPlainRuns(String paragraphText) {
+    requirePlainTextInlineElements();
+    List<org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR> directRs =
+        new ArrayList<>(delegate.getCTP().getRList());
+    List<XWPFRun> runs = new ArrayList<>();
+    List<String> runTexts = new ArrayList<>();
+    List<Integer> runStarts = new ArrayList<>();
+    List<Integer> directRIndices = new ArrayList<>();
+    StringBuilder joined = new StringBuilder();
+    for (int rIdx = 0; rIdx < directRs.size(); rIdx++) {
+      org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR ctr = directRs.get(rIdx);
+      if (ParagraphTextRanges.isPureCommentReferenceRun(ctr)) {
+        continue;
+      }
+      StringBuilder runTextBuilder = new StringBuilder();
+      for (int i = 0; i < ctr.sizeOfTArray(); i++) {
+        String value = ctr.getTArray(i).getStringValue();
+        if (value != null) {
+          runTextBuilder.append(value);
+        }
+      }
+      String runText = runTextBuilder.toString();
+      XWPFRun wrapper = null;
+      for (IRunElement element : delegate.getIRuns()) {
+        if (element instanceof XWPFRun && ((XWPFRun) element).getCTR() == ctr) {
+          wrapper = (XWPFRun) element;
+          break;
+        }
+      }
+      if (wrapper == null) {
+        wrapper = new XWPFRun(ctr, delegate);
+      }
+      runStarts.add(joined.length());
+      runTexts.add(runText);
+      runs.add(wrapper);
+      directRIndices.add(rIdx);
+      joined.append(runText);
+    }
+    if (!paragraphText.equals(joined.toString())) {
+      throw new UnsupportedFeatureException("段落文本无法安全映射到普通 run，暂不支持跨越超链接、图片、域或其他未建模内联内容");
+    }
+    return new DirectRunSpan(runs, runTexts, runStarts, directRIndices, directRs.size());
+  }
+
+  private static final class DirectRunSpan {
+    final List<XWPFRun> runs;
+    final List<String> runTexts;
+    final List<Integer> runStarts;
+    final List<Integer> directRIndices;
+    final int totalDirectRCount;
+
+    DirectRunSpan(
+        List<XWPFRun> runs,
+        List<String> runTexts,
+        List<Integer> runStarts,
+        List<Integer> directRIndices,
+        int totalDirectRCount) {
+      this.runs = runs;
+      this.runTexts = runTexts;
+      this.runStarts = runStarts;
+      this.directRIndices = directRIndices;
+      this.totalDirectRCount = totalDirectRCount;
     }
   }
 

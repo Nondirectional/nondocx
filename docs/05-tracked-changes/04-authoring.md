@@ -49,12 +49,12 @@ doc.paragraph(0).run(0).replaceTracked("审阅者甲", "替换文本");
 Run ins = doc.paragraph(0).addInsertion("审阅者甲", "新增的一句话");
 ins.bold().color("FF0000");   // 链式样式 —— 见 §3.5 带格式插入
 
-// 删除：把段内某个已有 run 标记为 tracked 删除
+// 删除：在原位置把段内某个已有 run 标记为 tracked 删除（不挪到段末）
 Paragraph p = doc.paragraph(0);
 Run target = p.run(2);
 p.addDeletion("审阅者甲", target);   // 返回 this（段落）
 
-// 替换：del + ins 的组合，一步完成
+// 替换：在原位置生成 del + ins 组合（r(前) → del → ins → r(后)），一步完成
 Run newRun = doc.paragraph(0).run(0).replaceTracked("审阅者甲", "替换后的文本");
 ```
 
@@ -67,8 +67,10 @@ Run newRun = doc.paragraph(0).run(0).replaceTracked("审阅者甲", "替换后�
 **几个 OOXML 细节**：
 
 - **插入**：段末新建 `<w:ins>`，内含一个带 `<w:t>` 的 `<w:r>`。
-- **删除**：段内新建 `<w:del>`，把目标 run 的 `<w:t>` 转 `<w:delText>`，再把该 `<w:r>` 迁入 `<w:del>` 内部。
-- **替换**：不是独立元素，是 `del`（原 run）+ `ins`（新文本）的组合；新 ins run 会**复制源 run 的六个内联样式属性**，保留原格式。
+- **删除**：在原 run 所在位置生成 `<w:del>`（`r(前) → del(r) → r(后)`），把目标 run 的每个 `<w:t>` **原地改名为 `<w:delText>`** 再迁入其中——多个 `w:t` 的先后顺序、`w:tab` 的相对位置和 `xml:space="preserve"` 全部保留（reject 时 `delText → t` 同样原地改名还原，不会把文本移到 tab 之后或逆序）。空 run 与含 tab 的整 run 均支持。
+- **替换**：不是独立元素，是原位置的 `del`（旧文本）+ 紧随其后的 `ins`（新文本）组合（`r(前) → del(旧) → ins(新) → r(后)`），**不会把新文本放到句号之后**；新 ins run **深拷贝源 run 的完整 `<w:rPr>`**（含 eastAsia 中文字体槽、颜色等未建模槽位），author 与自动分配的递增 `w:id` 正常写入。
+
+> **接受/拒绝与即时读取语义**：整 run 修订与 `addInsertion` 一样遵循既有 `text()` 即时口径——`delText` 永不进入 `text()`，新建 `<w:ins>` 文本在 **save+reopen** 后进入 `text()`。核对终稿请分别在接受/拒绝修订后的输出副本上保存重开（例如「金额为｜一百｜元。」中段替换为「两百」：接受重开为「金额为两百元。」，拒绝重开为「金额为一百元。」）。
 
 ### 为什么 addDeletion 返回段落而非 Run
 

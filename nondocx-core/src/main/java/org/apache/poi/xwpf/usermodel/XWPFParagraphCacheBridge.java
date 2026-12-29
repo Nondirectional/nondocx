@@ -95,6 +95,72 @@ public final class XWPFParagraphCacheBridge {
   }
 
   /**
+   * 仅替换段落缓存中被消费的普通 run 区间，保留其余 {@code XWPFRun} 包装实例不变。
+   *
+   * <p>供普通文本范围替换在 XML 原位增删后同步 {@code runs} / {@code iruns}：范围外的独立 run 保持同一 {@code XWPFRun}
+   * 对象引用（因此以对象身份解析的 {@code RunRef} 仍命中），被消费的 run 从两个列表移除，新 run 包装插入原首个被消费 run 的位置。与 {@link
+   * #refreshIfDisconnected} 不同，本方法不做全量重建， 也不会把修订包装内的 run 带入缓存。
+   *
+   * <p>按 {@code CTR} 引用身份（非 XML 值相等）匹配被消费节点，且 {@code IdentityHashMap} 不会对已断连的 {@code CTR} 调用 {@code
+   * hashCode()}。
+   *
+   * @param paragraph 目标段落
+   * @param consumedCtrs 已从 XML 树移除的被消费 {@code CTR}（顺序任意）
+   * @param insertedCtrs 已按阅读顺序插入 XML 的新 {@code CTR}（与返回列表顺序一一对应）
+   * @return 新插入各 {@code CTR} 对应的活 {@code XWPFRun}（同一实例已同步加入 {@code runs} 与 {@code iruns}）
+   */
+  public static java.util.List<XWPFRun> replacePlainTextRunSpan(
+      XWPFParagraph paragraph, java.util.List<CTR> consumedCtrs, java.util.List<CTR> insertedCtrs) {
+    java.util.IdentityHashMap<CTR, Boolean> consumed = new java.util.IdentityHashMap<>();
+    for (CTR ctr : consumedCtrs) {
+      consumed.put(ctr, Boolean.TRUE);
+    }
+    java.util.List<XWPFRun> wrappers = new java.util.ArrayList<>(insertedCtrs.size());
+    for (CTR ctr : insertedCtrs) {
+      wrappers.add(new XWPFRun(ctr, paragraph));
+    }
+
+    java.util.List<IRunElement> iruns = paragraph.iruns;
+    int irunInsertAt = -1;
+    for (int i = 0; i < iruns.size(); i++) {
+      IRunElement element = iruns.get(i);
+      if (element instanceof XWPFRun && consumed.containsKey(((XWPFRun) element).getCTR())) {
+        irunInsertAt = i;
+        break;
+      }
+    }
+    for (int i = iruns.size() - 1; i >= 0; i--) {
+      IRunElement element = iruns.get(i);
+      if (element instanceof XWPFRun && consumed.containsKey(((XWPFRun) element).getCTR())) {
+        iruns.remove(i);
+      }
+    }
+    if (irunInsertAt < 0 || irunInsertAt > iruns.size()) {
+      irunInsertAt = iruns.size();
+    }
+    iruns.addAll(irunInsertAt, wrappers);
+
+    java.util.List<XWPFRun> runs = paragraph.runs;
+    int runInsertAt = -1;
+    for (int i = 0; i < runs.size(); i++) {
+      if (consumed.containsKey(runs.get(i).getCTR())) {
+        runInsertAt = i;
+        break;
+      }
+    }
+    for (int i = runs.size() - 1; i >= 0; i--) {
+      if (consumed.containsKey(runs.get(i).getCTR())) {
+        runs.remove(i);
+      }
+    }
+    if (runInsertAt < 0 || runInsertAt > runs.size()) {
+      runInsertAt = runs.size();
+    }
+    runs.addAll(runInsertAt, wrappers);
+    return wrappers;
+  }
+
+  /**
    * 照抄 POI 5.2.5 {@code XWPFParagraph.buildRunsInOrderFromXml} 的重建遍历。
    *
    * <p>分支清单（勿自创，升级 POI 时对照新版复核，见类 Javadoc）：直接子 {@code CTR} → {@link XWPFRun}；{@code CTHyperlink} 内

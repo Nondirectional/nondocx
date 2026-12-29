@@ -219,7 +219,7 @@ check_quality({
 | `create_document` | Markdown 子集 + 样式 profile 一次性编译整份 docx，**替换** doc_id 会话文档（句柄不变、generation+1） |
 | `read_document` | 整篇文档的紧凑 Markdown 视图，行内格式按 `**粗**`/`*斜*`/`<u>下划线</u>` 回显（粗+下划线为 `**<u>…</u>**`，读回可还原），段落/表格带 `<!-- pN -->`/`<!-- tN -->` 短 ID，批注以 `<!-- 批注 pN #id [作者]: 内容 -->` 元数据行紧跟被评段落（回复行带 `回复#父id`，标题段落同样输出），页眉/页脚以 `<!-- 页眉: … -->`/`<!-- 页脚: … -->` 元数据行呈现，修订以文档尾 `<!-- 修订 … -->` 元数据行呈现（无修订不输出），与写侧同构（round-trip） |
 | `validate_document` | 复用 10 项质量检查，输出带 `v1/v2` 编号的问题清单 |
-| `edit_document` | 对既有文档应用一批**原子**编辑 ops（insert/replace_text/delete/set_style/table.set_cell/table.add_row/tracked.*/footer.set_page_number/header.set_text/comment.add/comment.reply），短 ID 锚点，支持 dry_run |
+| `edit_document` | 对既有文档应用一批**原子**编辑 ops（insert/replace_text/delete/set_style/table.set_cell/table.add_row/tracked.*/footer.set_page_number/header.set_text/comment.add/comment.reply），短 ID 锚点，支持 dry_run；`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 按段内从左到右全部非重叠命中统一处理，不支持结构在预检整体拒绝 |
 | `fill_template` | mustache 子集数据填充：`{{key}}` 值替换（跨 run 命中）、`{{#key}}…{{/key}}` 条件块、表格模板行按列表复制（保留格式） |
 | `render_preview` | LibreOffice headless 渲染 PDF/PNG（只读；soffice 路径经 `NONDOCX_SOFFICE` 配置，png 为首页） |
 
@@ -280,19 +280,21 @@ create_document({
 ```
 
 先 preflight 全部 op 再统一写入：锚点不存在、`find` 不在文中、行列越界、表格块非 end
-插入、引用本 patch 前序删除的锚点、同一锚点多个改文本 op、批注 id 不存在或是回复——任一失败
-**整体拒绝、零改动**。
+插入、引用本 patch 前序删除的锚点、同一锚点多个改文本 op、批注 id 不存在或是回复，以及
+`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 的目标区间越界、拆开 Unicode
+代理对或段落结构不支持安全切片——任一失败 **整体拒绝、零改动**（工具层返回 `INVALID_ARGUMENT` 并注明「文档未被修改」，错误消息带 `op[i]`、锚点与原因，`dry_run=true` 与正式调用使用同一预检）。
+
+**统一匹配与范围结构预检**：`replace_text`、`tracked.delete`、`tracked.replace`、`tracked.set_style`
+都对同一份段落原文从左到右精确（区分大小写、字面匹配）计算全部**非重叠**区间（每次从命中终点继续查找：`aaa` 找 `aa` 只命中 `[0,2)`，结果 `ba` 而非重叠/越界），再按区间从右向左应用。预检对**每个**区间调用 core `Paragraph.validateTextRange` 只读校验：**含超链接、图片、域、既有 `w:ins`/`w:del` 修订标记的段落按段保守拒绝（即使目标在超链接旁）**，目标带 `w:rPrChange` 或跨越批注锚点边界/非纯文本切片节点也拒绝——都在写入前失败，不会先写前序 op 再报错。整段批注标记（`comment.add` 引入的 `commentRangeStart`/`commentRangeEnd` 与零宽 `commentReference` run）与普通替换可正反序同批组合；`set_style` 与普通替换也可正反序同批，按操作顺序生效（`set_style` 先执行时新文字继承修改后的当前 run 样式）。
 
 **replace_text 的行内格式**：`text` 与 create_document 正文、table.set_cell 同一内容语言，
-支持 `**粗体**`/`*斜体*`/`` `代码` ``/`<u>下划线</u>`（未闭合标记原样保留）。给既有文字加粗 = 身份替换
-`find=逾期率 text=**逾期率**`；加下划线同理 `text=<u>逾期率</u>`。单 run 命中按 span **外科手术式拆分**：前后缀经 core
-`Paragraph.copyRun` 深拷贝源 run（完整 rPr 含 eastAsia 槽继承），替换片段再套粗/斜/下划线/代码
-字体；跨 run 命中整段重建（丢段内直接格式，记 warning）。纯文本（无标记）行为与 v1
-完全一致。
+支持 `**粗体**`/`*斜体*`/`` `代码` ``/`<u>下划线</u>`（未闭合标记原样保留字面）。给既有文字加粗 = 身份替换
+`find=逾期率 text=**逾期率**`；加下划线同理 `text=<u>逾期率</u>`。所有非重叠命中统一走 core
+`Paragraph.replaceRange` **局部写回**：纯文本（无标记）调字符串重载（单 run 命中原位改文字；跨 run 返回新文字 run，均保留前后缀与段落属性）；带格式调 `List<String>` 重载为每个片段单独建 run 再逐片叠加格式——**不再整段重建、不再产生「跨 run 丢格式」warning**。每处新文字继承**该处命中起点 run 的完整 `rPr`**（含 eastAsia 槽），前缀用首 run 样式、后缀保留末个源 run 样式；范围外独立 run 的底层 `XWPFRun` 身份不变（`RunRef` 仍可解析读写），`warnings` 与 `applied/changed` 语义不变（`applied` 按 op 计，`changed` 按锚点记一次）。
 
 **tracked.\*（修订模式）**：产出 Word 可审阅的 ins/del 修订（`author` 必传）。`tracked.replace`
-是**最小 diff**——只 del「find」范围、ins 紧随其后（core `Paragraph.replaceTrackedRange`），
-不是整段重建。`find` 多处命中全部替换。`tracked.insert`/`tracked.replace` 的 `text`
+是**最小 diff**——只 del「find」命中范围、ins 紧随其后（core `Paragraph.replaceTrackedRange`），
+不是整段重建。`find` 按上述非重叠规则全部命中统一处理，执行时按预检数值区间从右向左应用（右侧新产生的 `ins/del` 不会让左侧剩余区间失效）。`tracked.insert` 仍为段末插入、独占锚点，不走 `find`。`tracked.insert`/`tracked.replace` 的 `text`
 支持行内标记（`**粗**`/`*斜*`/`` `代码` ``/`<u>下划线</u>`，与 replace_text 同一内容语言）：多 span 生成
 **同一 `<w:ins>` 内的多 run**（读侧仍一条 INS、文本拼接），每个 run 继承被替换范围首
 run 的 rPr 再按 span 叠加格式。已知语义边界（**live/reopen 不同**，2026-10-30 实证修正）：

@@ -219,6 +219,135 @@ class CommentsAuthoringTest {
     }
   }
 
+  // ---------- 首期：整段批注与普通范围替换共存 ----------
+
+  @Test
+  void replaceRangeAfterAddCommentPreservesFourIdsAndFullCoverage() throws Exception {
+    byte[] bytes;
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("前段");
+      p.addRun("文本");
+      p.addRun("后缀");
+      Comment c = p.addComment("批注作者", "整段批注");
+      // 替换末尾（跨 run：从「文本」中的「本」到「后缀」尾）
+      p.replaceRange(3, 6, "结尾");
+      assertThat(p.text()).isEqualTo("前段文结尾");
+      bytes = saveBytes(doc);
+      assertFourIdsAndFullCoverage(c.id(), bytes);
+    }
+  }
+
+  @Test
+  void addCommentAfterReplaceRangePreservesFourIdsAndFullCoverage() throws Exception {
+    byte[] bytes;
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("前段");
+      p.addRun("文本后缀");
+      // 先替换末尾，再添加整段批注
+      p.replaceRange(4, 6, "末尾新");
+      assertThat(p.text()).isEqualTo("前段文本末尾新");
+      Comment c = p.addComment("批注作者", "后加批注");
+      bytes = saveBytes(doc);
+      assertFourIdsAndFullCoverage(c.id(), bytes);
+    }
+  }
+
+  @Test
+  void replaceRangeOnReopenedCommentedParagraphPreservesReferenceAndCoverage() throws Exception {
+    Path tmp = Files.createTempFile("comment-replace-", ".docx");
+    String commentId;
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("甲部分");
+      p.addRun("乙丙丁");
+      Comment c = p.addComment("批注作者", "原有批注");
+      commentId = c.id();
+      doc.save(tmp);
+    }
+    try (Document reopened = Docx.open(tmp)) {
+      Paragraph p = reopened.paragraph(0);
+      // 重开后 commentReference run 已在 POI runs/iruns 缓存中
+      assertThat(p.runs()).hasSize(3);
+      p.replaceRange(1, 4, "中间改"); // 跨 run：覆盖「部分」+「乙」
+      assertThat(p.text()).isEqualTo("甲中间改丙丁");
+      Path out = tmp.resolveSibling("comment-replace-out.docx");
+      reopened.save(out);
+      assertFourIdsAndFullCoverage(commentId, Files.readAllBytes(out));
+    } finally {
+      Files.deleteIfExists(tmp);
+      Files.deleteIfExists(tmp.resolveSibling("comment-replace-out.docx"));
+    }
+  }
+
+  private static byte[] saveBytes(Document doc) {
+    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+    doc.save(out);
+    return out.toByteArray();
+  }
+
+  /** 核对 commentRangeStart、commentRangeEnd、commentReference 与 comments.xml 四处同一 ID，且范围包住全部正文。 */
+  private static void assertFourIdsAndFullCoverage(String expectedId, byte[] docxBytes)
+      throws Exception {
+    try (Document check = Docx.open(new java.io.ByteArrayInputStream(docxBytes))) {
+      CTP ctp = check.paragraph(0).raw().getCTP();
+      assertThat(ctp.sizeOfCommentRangeStartArray()).isEqualTo(1);
+      assertThat(ctp.sizeOfCommentRangeEndArray()).isEqualTo(1);
+      assertThat(check.comments().list()).hasSize(1);
+      String id = check.comments().list().get(0).id();
+      assertThat(id).isEqualTo(expectedId);
+      assertThat(String.valueOf(ctp.getCommentRangeStartArray(0).getId())).isEqualTo(expectedId);
+      assertThat(String.valueOf(ctp.getCommentRangeEndArray(0).getId())).isEqualTo(expectedId);
+
+      List<String> names = childLocalNames(ctp);
+      assertThat(names.get(0)).isEqualTo("commentRangeStart");
+      assertThat(names.get(names.size() - 2)).isEqualTo("commentRangeEnd");
+      assertThat(names.get(names.size() - 1)).isEqualTo("r");
+
+      // commentRangeStart..commentRangeEnd 之间包住全部正文 run，之后只有引用 run
+      org.apache.xmlbeans.XmlCursor cur = ctp.newCursor();
+      StringBuilder coveredText = new StringBuilder();
+      boolean inRange = false;
+      boolean sawRangeEnd = false;
+      boolean seenRef = false;
+      try {
+        if (cur.toFirstChild()) {
+          do {
+            String local = cur.getName().getLocalPart();
+            if ("commentRangeStart".equals(local)) {
+              inRange = true;
+            } else if ("commentRangeEnd".equals(local)) {
+              inRange = false;
+              sawRangeEnd = true;
+            } else if ("r".equals(local)) {
+              var ctr =
+                  (org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR) cur.getObject();
+              if (ctr.sizeOfCommentReferenceArray() > 0) {
+                assertThat(sawRangeEnd).isTrue();
+                seenRef = true;
+                assertThat(String.valueOf(ctr.getCommentReferenceArray(0).getId()))
+                    .isEqualTo(expectedId);
+              } else {
+                assertThat(sawRangeEnd).as("正文 run 必须在 commentRangeEnd 之前").isFalse();
+                if (inRange) {
+                  for (int t = 0; t < ctr.sizeOfTArray(); t++) {
+                    coveredText.append(ctr.getTArray(t).getStringValue());
+                  }
+                }
+              }
+            }
+          } while (cur.toNextSibling());
+        }
+      } finally {
+        cur.dispose();
+      }
+      assertThat(sawRangeEnd).isTrue();
+      assertThat(seenRef).isTrue();
+      assertThat(coveredText.toString()).isEqualTo(check.paragraph(0).text());
+    }
+  }
+
   // ---------- helpers ----------
 
   /** 用 XmlBeans 手搓一个含若干带内容段落的 docx(确定性,不依赖 Word)。 */

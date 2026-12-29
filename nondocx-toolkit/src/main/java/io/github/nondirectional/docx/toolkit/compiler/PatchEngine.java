@@ -1,6 +1,7 @@
 package io.github.nondirectional.docx.toolkit.compiler;
 
 import io.github.nondirectional.docx.core.api.Document;
+import io.github.nondirectional.docx.core.api.exception.DocxException;
 import io.github.nondirectional.docx.core.api.style.Alignment;
 import io.github.nondirectional.docx.core.api.style.RunStyle;
 import io.github.nondirectional.docx.core.api.table.Table;
@@ -24,17 +25,20 @@ import java.util.Set;
  * read_document} 输出的 短 ID（{@code pN}/{@code tN}），插入内容用 Markdown 块表达（复用 {@link MarkdownParser} +
  * {@link DocumentCompiler}，不发明第二套内容语言）。
  *
- * <p><b>原子性。</b> 先 preflight 全部 op：锚点存在、参数合法、{@code find} 在段落文本中、 行列在界内、表格块只允许插到文档末尾、被本 patch 前序 op
- * 删除的锚点不得再引用。任一 失败抛 {@link PatchException}，<b>零写入</b>。执行期不存在可预期失败分支；POI 意外异常 直接上抛（由工具层报告「可能部分应用」）。
+ * <p><b>原子性。</b> 先 preflight 全部 op：锚点存在、参数合法、{@code find}
+ * 非空且在段落文本中（按从左到右非重叠匹配）、段落结构支持目标范围的安全映射与切片（core 只读预检）、 行列在界内、表格块只允许插到文档末尾、被本 patch 前序 op
+ * 删除的锚点不得再引用。任一可预见失败抛 {@link PatchException}，<b>零写入</b>（预演与正式调用同一预检）。
+ * 写入开始后的意外异常直接上抛（由工具层报告「可能部分应用」）。
  *
  * <p><b>op 集（v6，14 种）：</b>
  *
  * <ul>
  *   <li>{@code insert}——Markdown 块插入 {@code before}/{@code after} 锚点或文档 {@code start}/{code
  *       end}；含表格块时仅允许 {@code end}（core 无定位插表 API）；
- *   <li>{@code replace_text}——段落内精确子串替换；{@code text} 支持行内标记（{@code **粗**}/{@code *斜*}/{@code
- *       `代码`}/{@code <u>下划线</u>}，与 create_document/table.set_cell 同一内容语言）：单 run 命中按 span 拆分（前后缀经
- *       {@code copyRun} 继承原样式），跨 run 时整段重建（丢段内直接格式，记 warning）；
+ *   <li>{@code replace_text}——段落内精确子串从左到右非重叠匹配（全部命中统一处理）；{@code text} 支持行内标记（{@code **粗**}/{@code
+ *       *斜*}/{@code `代码`}/{@code <u>下划线</u>}，与 create_document/table.set_cell 同一内容语言）：普通替换统一走 core
+ *       {@code Paragraph.replaceRange} 局部写回，保留未命中前后缀与字符属性，不再整段重建；超链接/图片/域/既有修订/rPrChange
+ *       目标等不支持结构在预检整体拒绝；
  *   <li>{@code delete}——删除段落（删表不在 v2：core 无 API）；
  *   <li>{@code set_style}——套 profile 的 {@code body}/{@code heading} 样式，或显式 {@code align}/{@code
  *       line_spacing}/{@code bold}/{@code italic}（bold/italic 为整段字符格式，可与其余叠加）；
@@ -45,8 +49,9 @@ import java.util.Set;
  *       *斜*}/{@code `代码`}/{@code <u>下划线</u>} 行内标记（多 span 为同一 ins 内多 run，各持 rPr）。替换是最小 diff——只
  *       del「find」范围、ins 紧随其后（core {@code replaceTrackedRange}）；
  *   <li>{@code tracked.set_style}——以修订方式（rPrChange）变更<b>既有文字</b>的 bold/italic：{@code anchor}+
- *       {@code find} 定位（多处命中全部处理），{@code bold}/{@code italic} 至少给一个（true 设置 / false 取消）， {@code
- *       author} 必传。目标词与邻文同 run 时先拆 run 再逐 run 提交属性修订（core {@code Run.commitStyleAsTracked}），文本不变；
+ *       {@code find} 从左到右非重叠定位（全部非重叠命中统一处理、倒序应用，预检复用 core 只读范围校验），{@code bold}/{@code italic}
+ *       至少给一个（true 设置 / false 取消）， {@code author} 必传。目标词与邻文同 run 时先拆 run 再逐 run 提交属性修订（core {@code
+ *       Run.commitStyleAsTracked}），文本不变；
  *   <li>{@code footer.set_page_number}——页脚追加页码段落，{@code format} 支持 {@code {page}}/{@code {pages}}
  *       占位符（PAGE/NUMPAGES 域，带缓存结果 "1"，非渲染读者也能读到数字）；
  *   <li>{@code header.set_text}——页眉追加一段文本，{@code text} 必填非空、支持行内标记（{@code **粗**}/{@code *斜*}/{@code
@@ -72,6 +77,10 @@ public final class PatchEngine {
 
     PatchException(String message) {
       super(message);
+    }
+
+    PatchException(String message, Throwable cause) {
+      super(message, cause);
     }
   }
 
@@ -112,7 +121,7 @@ public final class PatchEngine {
       return changed;
     }
 
-    /** 宽容降级/格式丢失警告。 */
+    /** 提示性警告列表（首期普通替换不再产生跨 run 重建告警，保留字段与既有语义）。 */
     public List<String> warnings() {
       return warnings;
     }
@@ -320,15 +329,22 @@ public final class PatchEngine {
     String find = str(op, "find", index);
     String text = str(op, "text", index);
     String current = paragraph.text();
-    if (!current.contains(find)) {
+    List<int[]> ranges = occurrencesOf(current, find);
+    if (ranges.isEmpty()) {
       throw new PatchException(
           "op[" + index + "] 段落 " + anchor + " 文本中找不到「" + find + "」（实际: " + current + "）");
     }
-    // text 按行内标记解析（Markdown 是本编译器的统一内容语言，与 create_document/table.set_cell 一致）；
-    // 纯文本（无标记）保持原行为不变。
-    List<MarkdownDoc.Span> spans = MarkdownParser.parseInline(text);
+    // text 按行内标记解析（Markdown 是本编译器的统一内容语言）；纯文本（无标记）走 core String 重载。
+    List<MarkdownDoc.Span> spans = nonEmptySpans(text, index);
     boolean formatted =
         spans.stream().anyMatch(s -> s.bold() || s.italic() || s.code() || s.underline());
+    // 先对全部非重叠区间做 core 只读结构预检，任一不支持即整体拒绝（零写入）。
+    precheckRanges(index, "replace_text", paragraph, anchor, ranges);
+
+    List<MarkdownDoc.Span> effectiveSpans = List.copyOf(spans);
+    List<int[]> plannedRanges = copyRanges(ranges);
+    TextMatchPlan match =
+        new TextMatchPlan(index, anchor, paragraph, current, plannedRanges, effectiveSpans, null);
     return new PlannedOp(
         "replace_text " + anchor + " 「" + find + "」→「" + text + "」" + (formatted ? "（含格式）" : "")) {
       @Override
@@ -338,88 +354,22 @@ public final class PatchEngine {
           List<String> changed,
           List<String> warningsOut,
           StyleProfile profile) {
-        int runIndex = runContaining(paragraph, find);
-        if (runIndex >= 0 && !formatted) {
-          // 单 run 内命中：原位替换保样式。
-          Run run = paragraph.run(runIndex);
-          run.text(run.text().replace(find, text));
-        } else if (runIndex >= 0) {
-          replaceFormattedInRun(paragraph, runIndex, find, spans, profile);
-        } else if (formatted) {
-          // 跨 run 命中 + 带格式：整段重建为 span 序列（前后缀纯文本 run + 格式 run）。
-          String full = paragraph.text();
-          removeAllInline(paragraph);
-          int pos = 0;
-          for (int[] occ : occurrencesOf(full, find)) {
-            if (occ[0] > pos) {
-              paragraph.addRun(full.substring(pos, occ[0]));
+        // 同锚点独占保证执行期原文未被本批其它改文本 op 改动；命中区间从右到左应用，左侧区间偏移保持不变。
+        for (int i = match.ranges.size() - 1; i >= 0; i--) {
+          int start = match.ranges.get(i)[0];
+          int end = match.ranges.get(i)[1];
+          if (!formatted) {
+            match.paragraph.replaceRange(start, end, text);
+          } else {
+            List<Run> pieces = match.paragraph.replaceRange(start, end, spanTexts(match.spans));
+            for (int k = 0; k < pieces.size(); k++) {
+              applySpanFormat(pieces.get(k), match.spans.get(k), profile);
             }
-            for (MarkdownDoc.Span span : spans) {
-              applySpanFormat(paragraph.addRun(span.text()), span, profile);
-            }
-            pos = occ[1];
           }
-          if (pos < full.length()) {
-            paragraph.addRun(full.substring(pos));
-          }
-          warningsOut.add("replace_text " + anchor + " 跨 run 命中，段落已重建（段内直接格式丢失，替换片段按行内标记重建）");
-        } else {
-          // 跨 run 命中（纯文本）：整段重建为单 run（丢段内直接格式）。
-          String rebuilt = paragraph.text().replace(find, text);
-          removeAllInline(paragraph);
-          paragraph.addRun(rebuilt);
-          warningsOut.add("replace_text " + anchor + " 跨 run 命中，段落已重建为单 run（段内直接格式丢失，段落属性保留）");
         }
         changed.add(anchor);
       }
     };
-  }
-
-  /**
-   * 单 run 内的带格式替换。源 run 只保留前缀文本；替换片段逐 span、以及命中之间的间隔/后缀文本，均以<b>源 run 的深拷贝</b>承载 （完整 rPr 继承，含
-   * eastAsia 等未建模槽），span 再叠加粗/斜/下划线/代码字体。源 run 内多处命中全部处理（非重叠，与 {@code String.replace} 语义一致）。源 run
-   * 剩空文本时移除。
-   *
-   * <p>插入顺序陷阱：拷贝必须始终复制源 run——若顺序拷贝「上一份拷贝」，格式会逐份累积（第二份起继承第一份的加粗）。 因此所有 piece 都从源 run 索引拷贝（每次都插在源 run
-   * 紧后），按 piece <b>倒序</b>插入，最终恰好是正向顺序。
-   */
-  private static void replaceFormattedInRun(
-      Paragraph paragraph,
-      int runIndex,
-      String find,
-      List<MarkdownDoc.Span> spans,
-      StyleProfile profile) {
-    Run source = paragraph.run(runIndex);
-    String text = source.text();
-    List<int[]> occurrences = occurrencesOf(text, find);
-    // 正向 piece 序列：每个命中 → 逐 span；命中之间与结尾 → 原文本片段（纯 span，applySpanFormat 对其无操作）
-    List<MarkdownDoc.Span> pieces = new ArrayList<>();
-    for (int k = 0; k < occurrences.size(); k++) {
-      pieces.addAll(spans);
-      int gapStart = occurrences.get(k)[1];
-      int gapEnd = k + 1 < occurrences.size() ? occurrences.get(k + 1)[0] : text.length();
-      if (gapEnd > gapStart) {
-        pieces.add(MarkdownDoc.Span.text(text.substring(gapStart, gapEnd)));
-      }
-    }
-    source.text(text.substring(0, occurrences.get(0)[0]));
-    for (int i = pieces.size() - 1; i >= 0; i--) {
-      MarkdownDoc.Span piece = pieces.get(i);
-      Run copy = paragraph.copyRun(runIndex);
-      copy.text(piece.text());
-      applySpanFormat(copy, piece, profile);
-    }
-    if (source.text().isEmpty()) {
-      for (int i = 0; i < paragraph.inlineElements().size(); i++) {
-        if (paragraph.inlineElement(i) instanceof Run) {
-          Run element = (Run) paragraph.inlineElement(i);
-          if (element.raw() == source.raw()) {
-            paragraph.removeInlineElement(i);
-            break;
-          }
-        }
-      }
-    }
   }
 
   /** 逐 span 套行内格式：粗/斜/下划线叠加在继承的样式上；代码 span 两槽均改 profile 等宽字体（与 table.set_cell 一致）。 */
@@ -449,13 +399,6 @@ public final class PatchEngine {
       texts.add(span.text());
     }
     return texts;
-  }
-
-  /** 清空段落全部内联元素（含超链接等），供整段重建。 */
-  private static void removeAllInline(Paragraph paragraph) {
-    while (paragraph.inlineElements().size() > 0) {
-      paragraph.removeInlineElement(paragraph.inlineElements().size() - 1);
-    }
   }
 
   /** 在文本中从左到右收集 find 的全部非重叠命中（半开区间），与 {@code String.replace} 的替换语义一致。 */
@@ -740,8 +683,8 @@ public final class PatchEngine {
   /**
    * tracked.delete / tracked.replace：按 find 定位（多处命中全部处理，与 replace_text 一致）。
    *
-   * <p>preflight 只做存在性校验；<b>偏移量在执行时按活文本计算</b>（tracked del 会把被删文本从 text() 里移走，preflight
-   * 快照不能复用），从右到左应用避免偏移漂移。同锚点独占规则（{@link #claimAnchor}）保证执行时 文本就是 preflight 时看到的文本。
+   * <p>preflight 按原文从左到右计算全部非重叠数值区间，并对每个区间做 core 只读结构预检；<b>执行时同一 op 的命中从右到左应用</b>， 前一步右侧生成的 ins/del
+   * 不改变左侧剩余区间的当前偏移（同锚点独占规则保证其它 op 不改本段文本）。
    *
    * <p>tracked.replace 的 {@code text} 支持行内标记：多 span 时每次命中生成一条 {@code <w:ins>} 内的多 run（每个 run
    * 继承被替换范围首个 run 的 rPr，再按 span 叠加格式）。
@@ -752,15 +695,23 @@ public final class PatchEngine {
     String find = str(op, "find", index);
     String author = author(op, index);
     String text = deleteOnly ? null : str(op, "text", index);
-    List<MarkdownDoc.Span> spans = deleteOnly ? null : MarkdownParser.parseInline(text);
+    List<MarkdownDoc.Span> spans = deleteOnly ? List.of() : nonEmptySpans(text, index);
     boolean formatted =
-        spans != null
+        !deleteOnly
             && spans.stream().anyMatch(s -> s.bold() || s.italic() || s.code() || s.underline());
-    if (!paragraph.text().contains(find)) {
+    String current = paragraph.text();
+    List<int[]> ranges = occurrencesOf(current, find);
+    if (ranges.isEmpty()) {
       throw new PatchException(
-          "op[" + index + "] 段落 " + anchor + " 文本中找不到「" + find + "」（实际: " + paragraph.text() + "）");
+          "op[" + index + "] 段落 " + anchor + " 文本中找不到「" + find + "」（实际: " + current + "）");
     }
+    precheckRanges(
+        index, deleteOnly ? "tracked.delete" : "tracked.replace", paragraph, anchor, ranges);
+
     String described = deleteOnly ? "tracked.delete" : "tracked.replace";
+    TextMatchPlan match =
+        new TextMatchPlan(
+            index, anchor, paragraph, current, copyRanges(ranges), List.copyOf(spans), author);
     return new PlannedOp(
         described
             + " "
@@ -776,28 +727,22 @@ public final class PatchEngine {
           List<String> changed,
           List<String> warningsOut,
           StyleProfile profile) {
-        int[] applied = {0};
-        forEachOccurrenceRightToLeft(
-            paragraph,
-            find,
-            (start, end) -> {
-              if (deleteOnly) {
-                paragraph.deleteTrackedRange(author, start, end);
-              } else if (formatted) {
-                List<Run> inserted =
-                    paragraph.replaceTrackedRange(author, start, end, spanTexts(spans));
-                for (int i = 0; i < inserted.size(); i++) {
-                  applySpanFormat(inserted.get(i), spans.get(i), profile);
-                }
-              } else {
-                paragraph.replaceTrackedRange(author, start, end, text);
-              }
-              applied[0]++;
-            });
-        if (applied[0] == 0) {
-          // 独占规则下不应发生；真发生说明契约被打破，按执行期意外上抛
-          throw new IllegalStateException(
-              "tracked op 执行期未命中「" + find + "」（不应发生，文本在 preflight 后被改动）");
+        // 右向左应用数值区间：前一步右侧新产生的 ins/del 不影响左侧剩余区间的当前偏移。
+        for (int i = match.ranges.size() - 1; i >= 0; i--) {
+          int start = match.ranges.get(i)[0];
+          int end = match.ranges.get(i)[1];
+          if (deleteOnly) {
+            match.paragraph.deleteTrackedRange(match.author, start, end);
+          } else if (formatted) {
+            List<Run> inserted =
+                match.paragraph.replaceTrackedRange(
+                    match.author, start, end, spanTexts(match.spans));
+            for (int k = 0; k < inserted.size(); k++) {
+              applySpanFormat(inserted.get(k), match.spans.get(k), profile);
+            }
+          } else {
+            match.paragraph.replaceTrackedRange(match.author, start, end, text);
+          }
         }
         changed.add(anchor);
       }
@@ -831,7 +776,9 @@ public final class PatchEngine {
               + "如 {\"op\":\"tracked.set_style\",\"anchor\":\"p0\",\"find\":\"逾期率\",\"bold\":true,"
               + "\"author\":\"审查员\"}");
     }
-    if (!paragraph.text().contains(find)) {
+    String current = paragraph.text();
+    List<int[]> ranges = occurrencesOf(current, find);
+    if (ranges.isEmpty()) {
       throw new PatchException(
           "op["
               + index
@@ -840,11 +787,14 @@ public final class PatchEngine {
               + " 文本中找不到「"
               + find
               + "」（实际: "
-              + paragraph.text()
+              + current
               + "）；find 是段内既有文字的精确子串，正确写法如 "
               + "{\"op\":\"tracked.set_style\",\"anchor\":\"p0\",\"find\":\"逾期率\",\"bold\":true,"
               + "\"author\":\"审查员\"}");
     }
+    precheckRanges(index, "tracked.set_style", paragraph, anchor, ranges);
+    TextMatchPlan match =
+        new TextMatchPlan(index, anchor, paragraph, current, copyRanges(ranges), List.of(), author);
     String described =
         "tracked.set_style "
             + anchor
@@ -863,17 +813,15 @@ public final class PatchEngine {
           List<String> changed,
           List<String> warningsOut,
           StyleProfile profile) {
-        // 本 op 不改段落文本（拆 run 保持文本），occurrences 与 replace_text 同为非重叠语义；
-        // 从右到左应用与 tracked 家族一致（对纯格式变更是防御性习惯，保持同族口径）。
-        List<int[]> ranges = occurrencesOf(paragraph.text(), find);
-        if (ranges.isEmpty()) {
-          // 独占规则下不应发生；真发生说明契约被打破，按执行期意外上抛
-          throw new IllegalStateException(
-              "tracked.set_style 执行期未命中「" + find + "」（不应发生，文本在 preflight 后被改动）");
-        }
-        for (int i = ranges.size() - 1; i >= 0; i--) {
+        // 本 op 不改段落文本（拆 run 保持文本），与 replace_text/tracked.* 共用同一份非重叠匹配计划，倒序应用。
+        for (int i = match.ranges.size() - 1; i >= 0; i--) {
           trackedSetStyleOnRange(
-              paragraph, ranges.get(i)[0], ranges.get(i)[1], bold, italic, author);
+              match.paragraph,
+              match.ranges.get(i)[0],
+              match.ranges.get(i)[1],
+              bold,
+              italic,
+              author);
         }
         changed.add(anchor);
       }
@@ -954,7 +902,7 @@ public final class PatchEngine {
     return styled;
   }
 
-  /** 按对象身份移除段落里的指定 run（用于拆分后源 run 剩空文本时清理，与 replaceFormattedInRun 同手法）。 */
+  /** 按对象身份移除段落里的指定 run（用于拆分后源 run 剩空文本时清理）。 */
   private static void removeEmptyRun(Paragraph paragraph, Run run) {
     for (int i = 0; i < paragraph.inlineElements().size(); i++) {
       if (paragraph.inlineElement(i) instanceof Run) {
@@ -1152,27 +1100,68 @@ public final class PatchEngine {
     };
   }
 
-  /** 在段落活文本里从右到左枚举 find 的全部命中（半开区间），供 tracked op 依次应用。 */
-  private interface OccurrenceVisitor {
-
-    void accept(int start, int end);
+  /** 过滤空文本 span 并保证非空（避免解析结果进入 core 范围 API 后触发执行期空串校验）。 */
+  private static List<MarkdownDoc.Span> nonEmptySpans(String text, int index) {
+    List<MarkdownDoc.Span> parsed = MarkdownParser.parseInline(text);
+    List<MarkdownDoc.Span> nonEmpty = new ArrayList<>(parsed.size());
+    for (MarkdownDoc.Span span : parsed) {
+      if (span.text() != null && !span.text().isEmpty()) {
+        nonEmpty.add(span);
+      }
+    }
+    if (nonEmpty.isEmpty()) {
+      throw new PatchException("op[" + index + "] text 解析行内标记后无可写入文本: " + text);
+    }
+    return nonEmpty;
   }
 
-  private static void forEachOccurrenceRightToLeft(
-      Paragraph paragraph, String find, OccurrenceVisitor visitor) {
-    String text = paragraph.text();
-    List<int[]> ranges = new ArrayList<>();
-    int from = 0;
-    while (from <= text.length()) {
-      int found = text.indexOf(find, from);
-      if (found < 0) {
-        break;
+  /** 对每个区间调用 core 只读预检；任何可预见的范围或结构失败转为 PatchException（整体零写入）。 */
+  private static void precheckRanges(
+      int index, String kind, Paragraph paragraph, String anchor, List<int[]> ranges) {
+    for (int[] range : ranges) {
+      try {
+        paragraph.validateTextRange(range[0], range[1]);
+      } catch (DocxException | IllegalArgumentException e) {
+        String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        throw new PatchException(
+            "op[" + index + "] " + anchor + " 的 " + kind + " 无法安全执行：" + reason, e);
       }
-      ranges.add(new int[] {found, found + find.length()});
-      from = found + 1;
     }
-    for (int i = ranges.size() - 1; i >= 0; i--) {
-      visitor.accept(ranges.get(i)[0], ranges.get(i)[1]);
+  }
+
+  private static List<int[]> copyRanges(List<int[]> ranges) {
+    List<int[]> copy = new ArrayList<>(ranges.size());
+    for (int[] r : ranges) {
+      copy.add(new int[] {r[0], r[1]});
+    }
+    return java.util.Collections.unmodifiableList(copy);
+  }
+
+  private static final class TextMatchPlan {
+
+    final int opIndex;
+    final String anchor;
+    final Paragraph paragraph;
+    final String originalText;
+    final List<int[]> ranges;
+    final List<MarkdownDoc.Span> spans;
+    final String author;
+
+    TextMatchPlan(
+        int opIndex,
+        String anchor,
+        Paragraph paragraph,
+        String originalText,
+        List<int[]> ranges,
+        List<MarkdownDoc.Span> spans,
+        String author) {
+      this.opIndex = opIndex;
+      this.anchor = anchor;
+      this.paragraph = paragraph;
+      this.originalText = originalText;
+      this.ranges = ranges;
+      this.spans = spans;
+      this.author = author;
     }
   }
 
@@ -1198,17 +1187,6 @@ public final class PatchEngine {
       }
     }
     throw new IllegalStateException("插入锚点在执行期找不到（不应发生）");
-  }
-
-  /** 命中 find 的 run 序号（find 完整落在单个 run 内返回索引，否则 -1）。 */
-  private static int runContaining(Paragraph paragraph, String find) {
-    for (int i = 0; i < paragraph.runs().size(); i++) {
-      String text = paragraph.run(i).text();
-      if (text != null && text.contains(find)) {
-        return i;
-      }
-    }
-    return -1;
   }
 
   private static String describeBlocks(List<Block> blocks) {

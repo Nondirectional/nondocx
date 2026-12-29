@@ -120,6 +120,44 @@ class ElementResolverTest {
   }
 
   @Test
+  void runRefsOutsideReplacedRangeKeepIdentityAndRemainWritable() {
+    try (Document doc = Docx.create()) {
+      Paragraph paragraph = doc.addParagraph();
+      Run prefix = paragraph.addRun("前");
+      paragraph.addRun("目");
+      paragraph.addRun("标");
+      Run suffix = paragraph.addRun("后");
+
+      ElementResolver resolver = new ElementResolver(new DocumentRef("conv", 1L), doc);
+      RunRef prefixRef = resolver.reference(prefix);
+      RunRef suffixRef = resolver.reference(suffix);
+      RunRef hitStartRef = resolver.reference(paragraph.run(1));
+      Object prefixXw = prefix.raw();
+      Object suffixXw = suffix.raw();
+
+      // 直接走 core 普通范围替换（跨 run），不经 toolkit
+      java.util.List<Run> pieces = paragraph.replaceRange(1, 3, java.util.List.of("新", "词"));
+      assertThat(pieces).hasSize(2);
+      assertThat(paragraph.text()).isEqualTo("前新词后");
+
+      Run resolvedPrefix = resolver.resolve(prefixRef);
+      Run resolvedSuffix = resolver.resolve(suffixRef);
+      assertThat(resolvedPrefix.raw()).isSameAs(prefixXw);
+      assertThat(resolvedSuffix.raw()).isSameAs(suffixXw);
+      resolvedPrefix.bold();
+      resolvedSuffix.italic();
+      assertThat(prefix.isBold()).isTrue();
+      assertThat(suffix.isItalic()).isTrue();
+
+      // 被消费移除的原 run 句柄不可再按普通 run 解析，需重新获取
+      assertThatThrownBy(() -> resolver.resolve(hitStartRef))
+          .isInstanceOfSatisfying(
+              RefResolutionException.class,
+              e -> assertThat(e.code()).isEqualTo(RefResolutionCode.ELEMENT_REMOVED));
+    }
+  }
+
+  @Test
   void removedCellReturnsElementRemoved() {
     try (Document doc = Docx.create()) {
       var row = doc.addTable().addRow();

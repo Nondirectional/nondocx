@@ -8,8 +8,15 @@ import io.github.nondirectional.docx.core.api.Document;
 import io.github.nondirectional.docx.core.api.style.Alignment;
 import io.github.nondirectional.docx.core.api.style.HeadingLevel;
 import io.github.nondirectional.docx.core.api.style.ListKind;
+import io.github.nondirectional.docx.core.api.style.RunStyle;
+import io.github.nondirectional.docx.core.api.text.Paragraph;
+import io.github.nondirectional.docx.core.api.text.Run;
 import io.github.nondirectional.docx.toolkit.compiler.PatchEngine.PatchException;
 import io.github.nondirectional.docx.toolkit.compiler.PatchEngine.PatchResult;
+import io.github.nondirectional.docx.toolkit.ref.DocumentRef;
+import io.github.nondirectional.docx.toolkit.ref.ElementResolver;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -132,20 +139,32 @@ class PatchEngineTest {
   }
 
   @Test
-  void replaceTextAcrossRunsRebuildsWithWarning() {
+  void replaceTextAcrossRunsPreservesNeighborsWithoutWarning() {
     Document doc = sample();
     try {
-      // 把「第一段」拆成两个 run，find 跨 run
-      Paragraph_Without_Helpers.split(doc.paragraph(0));
+      Paragraph p = doc.paragraph(0);
+      while (p.inlineElements().size() > 0) {
+        p.removeInlineElement(0);
+      }
+      p.addRun("前缀").bold();
+      p.addRun("第一").color("C00000");
+      p.addRun("段");
+      p.addRun("后缀").italic();
+
       PatchResult result =
           PatchEngine.apply(
               doc,
               ops(op("op", "replace_text", "anchor", "p0", "find", "第一段", "text", "新的整段")),
               REPORT_CN,
               false);
-      assertThat(doc.paragraph(0).text()).isEqualTo("新的整段");
-      assertThat(doc.paragraph(0).runs()).hasSize(1);
-      assertThat(result.warnings()).anyMatch(w -> w.contains("跨 run"));
+      assertThat(p.text()).isEqualTo("前缀新的整段后缀");
+      assertThat(p.runs()).hasSize(3);
+      assertThat(p.run(0).isBold()).isTrue();
+      assertThat(p.run(1).text()).isEqualTo("新的整段");
+      assertThat(p.run(1).color()).isEqualTo("C00000");
+      assertThat(p.run(2).isItalic()).isTrue();
+      assertThat(result.warnings()).isEmpty();
+      assertThat(reopenedText(doc)).isEqualTo("前缀新的整段后缀");
     } finally {
       doc.close();
     }
@@ -299,10 +318,18 @@ class PatchEngineTest {
   }
 
   @Test
-  void replaceTextWithMarkerAcrossRunsRebuildsAsSpanSequence() {
+  void replaceTextWithMarkerAcrossRunsAppliesSpanSequenceWithoutWarning() {
     Document doc = sample();
     try {
-      Paragraph_Without_Helpers.split(doc.paragraph(0)); // 「第一」+「段」
+      Paragraph p = doc.paragraph(0);
+      while (p.inlineElements().size() > 0) {
+        p.removeInlineElement(0);
+      }
+      p.addRun("前缀").color("112233");
+      p.addRun("第一");
+      p.addRun("段");
+      p.addRun("后缀");
+
       PatchResult result =
           PatchEngine.apply(
               doc,
@@ -314,11 +341,19 @@ class PatchEngineTest {
                       "text", "**新的**整段")),
               REPORT_CN,
               false);
-      assertThat(doc.paragraph(0).text()).isEqualTo("新的整段");
-      assertThat(doc.paragraph(0).runs()).hasSize(2);
-      assertThat(doc.paragraph(0).run(0).isBold()).isTrue();
-      assertThat(doc.paragraph(0).run(1).isBold()).isFalse();
-      assertThat(result.warnings()).anyMatch(w -> w.contains("跨 run"));
+      assertThat(p.text()).isEqualTo("前缀新的整段后缀");
+      assertThat(p.runs()).hasSize(4);
+      assertThat(p.run(0).text()).isEqualTo("前缀");
+      assertThat(p.run(0).isBold()).isFalse();
+      assertThat(p.run(0).color()).isEqualTo("112233");
+      assertThat(p.run(1).text()).isEqualTo("新的");
+      assertThat(p.run(1).isBold()).isTrue();
+      assertThat(p.run(2).text()).isEqualTo("整段");
+      assertThat(p.run(2).isBold()).isFalse();
+      assertThat(p.run(3).text()).isEqualTo("后缀");
+      assertThat(p.run(3).isBold()).isFalse();
+      assertThat(result.warnings()).isEmpty();
+      assertThat(reopenedText(doc)).isEqualTo("前缀新的整段后缀");
     } finally {
       doc.close();
     }
@@ -1675,10 +1710,18 @@ class PatchEngineTest {
   }
 
   @Test
-  void replaceTextWithUnderlineAcrossRunsRebuildsAsSpanSequence() {
+  void replaceTextWithUnderlineAcrossRunsPreservesNeighborsWithoutWarning() {
     Document doc = sample();
     try {
-      Paragraph_Without_Helpers.split(doc.paragraph(0)); // 「第一」+「段」
+      Paragraph p = doc.paragraph(0);
+      while (p.inlineElements().size() > 0) {
+        p.removeInlineElement(0);
+      }
+      p.addRun("前缀").color("112233");
+      p.addRun("第一");
+      p.addRun("段");
+      p.addRun("后缀").bold();
+
       PatchResult result =
           PatchEngine.apply(
               doc,
@@ -1690,13 +1733,18 @@ class PatchEngineTest {
                       "text", "前<u>新的</u>")),
               REPORT_CN,
               false);
-      assertThat(doc.paragraph(0).text()).isEqualTo("前新的");
-      assertThat(doc.paragraph(0).runs()).hasSize(2);
-      assertThat(doc.paragraph(0).run(0).text()).isEqualTo("前");
-      assertThat(doc.paragraph(0).run(0).isUnderline()).isFalse();
-      assertThat(doc.paragraph(0).run(1).text()).isEqualTo("新的");
-      assertThat(doc.paragraph(0).run(1).isUnderline()).isTrue();
-      assertThat(result.warnings()).anyMatch(w -> w.contains("跨 run"));
+      assertThat(p.text()).isEqualTo("前缀前新的后缀");
+      assertThat(p.runs()).hasSize(4);
+      assertThat(p.run(0).text()).isEqualTo("前缀");
+      assertThat(p.run(0).color()).isEqualTo("112233");
+      assertThat(p.run(1).text()).isEqualTo("前");
+      assertThat(p.run(1).isUnderline()).isFalse();
+      assertThat(p.run(2).text()).isEqualTo("新的");
+      assertThat(p.run(2).isUnderline()).isTrue();
+      assertThat(p.run(3).text()).isEqualTo("后缀");
+      assertThat(p.run(3).isBold()).isTrue();
+      assertThat(result.warnings()).isEmpty();
+      assertThat(reopenedText(doc)).isEqualTo("前缀前新的后缀");
     } finally {
       doc.close();
     }
@@ -1857,6 +1905,955 @@ class PatchEngineTest {
     }
   }
 
+  // ==================== 首期保真回归：F3 / F4 / F5 / F6 与预检零写入 ====================
+
+  /** F3：同一段可见文字无论拆成几个 run，replace_text 命中次数与结果都与 String.replace 一致。 */
+  @Test
+  void replaceTextMatchResultIsInvariantToRunSplits() {
+    // 甲甲 vs 甲|甲
+    for (boolean split : new boolean[] {false, true}) {
+      Document doc = Docx.create();
+      try {
+        Paragraph p = doc.addParagraph();
+        if (split) {
+          p.addRun("甲");
+          p.addRun("甲");
+        } else {
+          p.addRun("甲甲");
+        }
+        PatchResult r =
+            PatchEngine.apply(
+                doc,
+                ops(op("op", "replace_text", "anchor", "p0", "find", "甲", "text", "乙")),
+                REPORT_CN,
+                false);
+        assertThat(r.warnings()).noneMatch(w -> w.contains("跨 run"));
+        assertThat(reopenedText(doc)).isEqualTo("乙乙");
+      } finally {
+        doc.close();
+      }
+    }
+
+    // 枚举「甲乙甲乙」的 8 种非空 run 切分方式
+    String source = "甲乙甲乙";
+    for (int mask = 0; mask < 8; mask++) {
+      Document doc = Docx.create();
+      try {
+        Paragraph p = doc.addParagraph();
+        int begin = 0;
+        for (int cut = 1; cut < source.length(); cut++) {
+          if ((mask & (1 << (cut - 1))) != 0) {
+            p.addRun(source.substring(begin, cut));
+            begin = cut;
+          }
+        }
+        p.addRun(source.substring(begin));
+        PatchEngine.apply(
+            doc,
+            ops(op("op", "replace_text", "anchor", "p0", "find", "甲乙", "text", "丙")),
+            REPORT_CN,
+            false);
+        assertThat(reopenedText(doc)).as("切分掩码 %s", Integer.toBinaryString(mask)).isEqualTo("丙丙");
+      } finally {
+        doc.close();
+      }
+    }
+
+    // 同段同时存在完整命中与跨 run 命中
+    Document mixed = Docx.create();
+    try {
+      Paragraph p = mixed.addParagraph();
+      p.addRun("甲乙");
+      p.addRun("与");
+      p.addRun("甲");
+      p.addRun("乙");
+      p.addRun("尾");
+      PatchEngine.apply(
+          mixed,
+          ops(op("op", "replace_text", "anchor", "p0", "find", "甲乙", "text", "丙")),
+          REPORT_CN,
+          false);
+      assertThat(reopenedText(mixed)).isEqualTo("丙与丙尾");
+    } finally {
+      mixed.close();
+    }
+
+    // aaa 查找 aa 替换为 b：普通结果 ba（与 Java 字面替换一致）
+    Document aaa = Docx.create();
+    try {
+      aaa.addParagraph("aaa");
+      PatchEngine.apply(
+          aaa,
+          ops(op("op", "replace_text", "anchor", "p0", "find", "aa", "text", "b")),
+          REPORT_CN,
+          false);
+      assertThat(reopenedText(aaa)).isEqualTo("aaa".replace("aa", "b")).isEqualTo("ba");
+    } finally {
+      aaa.close();
+    }
+  }
+
+  /** F3 补充：aaa 中非重叠命中一次，普通结果与修订接受均为 ba，拒绝为 aaa。 */
+  @Test
+  void overlappingFindUsesNonOverlappingLeftToRightOccurrences() {
+    Document plain = Docx.create();
+    try {
+      Paragraph p = plain.addParagraph();
+      p.addRun("a");
+      p.addRun("a");
+      p.addRun("a");
+      PatchResult r =
+          PatchEngine.apply(
+              plain,
+              ops(op("op", "replace_text", "anchor", "p0", "find", "aa", "text", "b")),
+              REPORT_CN,
+              false);
+      assertThat(r.applied()).isEqualTo(1);
+      assertThat(plain.paragraph(0).text()).isEqualTo("ba");
+      assertThat(reopenedText(plain)).isEqualTo("ba");
+    } finally {
+      plain.close();
+    }
+
+    Document tracked = Docx.create();
+    try {
+      Paragraph p = tracked.addParagraph();
+      p.addRun("aa");
+      p.addRun("a");
+      PatchResult dry =
+          PatchEngine.apply(
+              tracked,
+              ops(
+                  op(
+                      "op",
+                      "tracked.replace",
+                      "anchor",
+                      "p0",
+                      "find",
+                      "aa",
+                      "text",
+                      "b",
+                      "author",
+                      "审查员")),
+              REPORT_CN,
+              true);
+      assertThat(dry.dryRun()).isTrue();
+      assertThat(dry.applied()).isEqualTo(1);
+      assertThat(tracked.trackedChanges().list()).isEmpty();
+
+      PatchResult r =
+          PatchEngine.apply(
+              tracked,
+              ops(
+                  op(
+                      "op",
+                      "tracked.replace",
+                      "anchor",
+                      "p0",
+                      "find",
+                      "aa",
+                      "text",
+                      "b",
+                      "author",
+                      "审查员")),
+              REPORT_CN,
+              false);
+      assertThat(r.applied()).isEqualTo(1);
+      assertThat(r.changed()).containsExactly("p0");
+
+      byte[] bytes = saveBytes(tracked);
+      assertThat(trackedTextAfter(bytes, true)).isEqualTo("ba");
+      assertThat(trackedTextAfter(bytes, false)).isEqualTo("aaa");
+    } finally {
+      tracked.close();
+    }
+
+    // 替换词中再次出现查找词不触发二次替换；tracked.delete 同样非重叠
+    Document twice = Docx.create();
+    try {
+      twice.addParagraph("甲甲");
+      PatchEngine.apply(
+          twice,
+          ops(
+              op(
+                  "op",
+                  "tracked.replace",
+                  "anchor",
+                  "p0",
+                  "find",
+                  "甲",
+                  "text",
+                  "甲甲",
+                  "author",
+                  "审查员")),
+          REPORT_CN,
+          false);
+      assertThat(trackedTextAfter(saveBytes(twice), true)).isEqualTo("甲甲甲甲");
+      assertThat(trackedTextAfter(saveBytes(twice), false)).isEqualTo("甲甲");
+    } finally {
+      twice.close();
+    }
+
+    Document delDoc = Docx.create();
+    try {
+      delDoc.addParagraph("aaaa");
+      PatchResult r =
+          PatchEngine.apply(
+              delDoc,
+              ops(op("op", "tracked.delete", "anchor", "p0", "find", "aa", "author", "审查员")),
+              REPORT_CN,
+              false);
+      assertThat(r.applied()).isEqualTo(1);
+      byte[] bytes = saveBytes(delDoc);
+      assertThat(trackedTextAfter(bytes, true)).isEmpty();
+      assertThat(trackedTextAfter(bytes, false)).isEqualTo("aaaa");
+    } finally {
+      delDoc.close();
+    }
+  }
+
+  /** F4：跨 run 普通替换保留未命中样式、段落属性和范围外 run 引用。 */
+  @Test
+  void replaceTextAcrossRunsPreservesNeighborsStylesAndRefs() {
+    Document doc = Docx.create();
+    try {
+      Paragraph p = doc.addParagraph();
+      p.alignment(Alignment.CENTER);
+      p.shading("F1F5F9");
+      Run prefix = p.addRun("金额为");
+      prefix.color("1F4E79").fontSize(14);
+      setEastAsia(prefix, "黑体");
+      Run hitStart = p.addRun("一");
+      hitStart.italic().color("C00000").fontSize(12);
+      setEastAsia(hitStart, "宋体");
+      Run hitRest = p.addRun("百");
+      hitRest.bold();
+      setEastAsia(hitRest, "楷体");
+      Run suffix = p.addRun("元。");
+      suffix.underline().color("2E75B6");
+      setEastAsia(suffix, "仿宋");
+
+      ElementResolver resolver = new ElementResolver(new DocumentRef("conv", 1L), doc);
+      var prefixRef = resolver.reference(prefix);
+      var suffixRef = resolver.reference(suffix);
+      Object prefixRaw = prefix.raw();
+      Object suffixRaw = suffix.raw();
+
+      PatchResult result =
+          PatchEngine.apply(
+              doc,
+              ops(op("op", "replace_text", "anchor", "p0", "find", "一百", "text", "两百")),
+              REPORT_CN,
+              false);
+
+      assertThat(result.warnings()).isEmpty();
+      assertThat(p.text()).isEqualTo("金额为两百元。");
+      assertThat(reopenedText(doc)).isEqualTo("金额为两百元。");
+
+      // 范围外独立 run 的底层 XWPFRun 身份不变，RunRef 仍可解析并读写
+      assertThat(p.raw().getRuns()).anyMatch(r -> r == prefixRaw);
+      assertThat(p.raw().getRuns()).anyMatch(r -> r == suffixRaw);
+      Run resolvedPrefix = resolver.resolve(prefixRef);
+      Run resolvedSuffix = resolver.resolve(suffixRef);
+      assertThat(resolvedPrefix.raw()).isSameAs(prefixRaw);
+      assertThat(resolvedSuffix.raw()).isSameAs(suffixRaw);
+      resolvedPrefix.color("333333");
+      assertThat(prefix.color()).isEqualTo("333333");
+
+      // 前缀/后缀样式保留（前缀未被命中起点样式覆盖）
+      assertThat(prefix.isItalic()).isFalse();
+      assertThat(prefix.fontSize()).isEqualTo(14);
+      assertThat(fontEastAsia(prefix)).isEqualTo("黑体");
+      assertThat(suffix.isUnderline()).isTrue();
+      assertThat(suffix.color()).isEqualTo("2E75B6");
+      assertThat(fontEastAsia(suffix)).isEqualTo("仿宋");
+
+      // 新文字继承命中起点（一）的完整 rPr
+      Run newRun = p.runs().stream().filter(r -> r.text().equals("两百")).findFirst().orElseThrow();
+      assertThat(newRun.isItalic()).isTrue();
+      assertThat(newRun.isBold()).isFalse();
+      assertThat(newRun.color()).isEqualTo("C00000");
+      assertThat(fontEastAsia(newRun)).isEqualTo("宋体");
+      assertThat(p.alignment()).isEqualTo(Alignment.CENTER);
+      assertThat(p.shading().fill()).isEqualTo("F1F5F9");
+    } finally {
+      doc.close();
+    }
+  }
+
+  /** F4 补充：带行内标记的跨 run 替换只给新片段叠加格式，不影响前后缀与相邻片段。 */
+  @Test
+  void replaceTextFormattedAcrossRunsDoesNotBleedIntoNeighbors() {
+    Document doc = Docx.create();
+    try {
+      Paragraph p = doc.addParagraph();
+      Run prefix = p.addRun("前");
+      prefix.color("112233");
+      p.addRun("一");
+      p.addRun("百");
+      p.addRun("后").italic();
+
+      PatchEngine.apply(
+          doc,
+          ops(op("op", "replace_text", "anchor", "p0", "find", "一百", "text", "**两**百")),
+          REPORT_CN,
+          false);
+
+      assertThat(p.text()).isEqualTo("前两百后");
+      assertThat(reopenedText(doc)).isEqualTo("前两百后");
+      assertThat(p.run(0).text()).isEqualTo("前");
+      assertThat(p.run(0).isBold()).isFalse();
+      assertThat(p.run(0).color()).isEqualTo("112233");
+      assertThat(p.run(1).text()).isEqualTo("两");
+      assertThat(p.run(1).isBold()).isTrue();
+      assertThat(p.run(2).text()).isEqualTo("百");
+      assertThat(p.run(2).isBold()).isFalse();
+      assertThat(p.run(3).text()).isEqualTo("后");
+      assertThat(p.run(3).isBold()).isFalse();
+      assertThat(p.run(3).isItalic()).isTrue();
+    } finally {
+      doc.close();
+    }
+  }
+
+  /** F6：含超链接段落前序 insert 成功、后序 tracked.replace 不支持时，dry-run 与执行均零写入拒绝。 */
+  @Test
+  void hyperlinkParagraphPreflightRejectsWholeBatchInBothModesWithoutWrite() throws Exception {
+    for (String kind :
+        List.of("tracked.replace", "tracked.delete", "replace_text", "tracked.set_style")) {
+      Document doc = Docx.create();
+      try {
+        Paragraph p = doc.addParagraph();
+        p.addRun("前");
+        p.addHyperlink("链接", "https://example.com/a");
+        Map<String, Object> target = sampleOpForKind(kind, "前", "改");
+        List<Object> batch = ops(op("op", "insert", "position", "end", "block", "新增一段"), target);
+
+        assertBatchRejectedWithOpAndAnchor(doc, batch, "op[1]", "p0");
+      } finally {
+        doc.close();
+      }
+    }
+  }
+
+  /** 图片/域段落、既有 rPrChange 目标、代理对拆开边界均在预检零写入拒绝。 */
+  @Test
+  void unsupportedStructureAndRangeEdgesAreRejectedAtPreflightWithoutWrite() throws Exception {
+    // 图片段落（即使目标在图片旁）
+    Document imageDoc = Docx.create();
+    try {
+      Paragraph p = imageDoc.addParagraph();
+      p.addRun("前");
+      p.addImage(tinyPng(), io.github.nondirectional.docx.core.api.image.ImageType.PNG, 1, 1);
+      assertBatchRejectedWithOpAndAnchor(
+          imageDoc,
+          ops(op("op", "replace_text", "anchor", "p0", "find", "前", "text", "改")),
+          "op[0]",
+          "p0");
+    } finally {
+      imageDoc.close();
+    }
+
+    // 域段落
+    Document fieldDoc = Docx.create();
+    try {
+      Paragraph p = fieldDoc.addParagraph();
+      p.addSimpleField("PAGE");
+      p.addRun("后文");
+      assertBatchRejectedWithOpAndAnchor(
+          fieldDoc,
+          ops(
+              op(
+                  "op",
+                  "tracked.replace",
+                  "anchor",
+                  "p0",
+                  "find",
+                  "后文",
+                  "text",
+                  "改",
+                  "author",
+                  "甲")),
+          "op[0]",
+          "p0");
+    } finally {
+      fieldDoc.close();
+    }
+
+    // 既有 rPrChange 目标（replace_text 与 tracked.set_style 都不得复制或叠加）
+    for (String kind : List.of("replace_text", "tracked.replace", "tracked.set_style")) {
+      Document rprDoc = Docx.create();
+      try {
+        Paragraph p = rprDoc.addParagraph();
+        Run r = p.addRun("目标");
+        RunStyle before = r.style();
+        r.bold();
+        r.commitStyleAsTracked("原修订", before);
+        Map<String, Object> targetOp = sampleOpForKind(kind, "目标", "新");
+        assertBatchRejectedWithOpAndAnchor(rprDoc, ops(targetOp), "op[0]", "p0");
+      } finally {
+        rprDoc.close();
+      }
+    }
+
+    // 代理对边界被 find 拆开
+    Document emojiDoc = Docx.create();
+    try {
+      emojiDoc.addParagraph("A😀B");
+      assertBatchRejectedWithOpAndAnchor(
+          emojiDoc,
+          ops(op("op", "replace_text", "anchor", "p0", "find", "\uD83D", "text", "改")),
+          "op[0]",
+          "p0");
+    } finally {
+      emojiDoc.close();
+    }
+
+    // 合法预演零写入
+    Document okDoc = Docx.create();
+    try {
+      okDoc.addParagraph("金额一百元");
+      String before = okDoc.raw().getDocument().getBody().xmlText();
+      PatchResult dry =
+          PatchEngine.apply(
+              okDoc,
+              ops(op("op", "replace_text", "anchor", "p0", "find", "一百", "text", "两百")),
+              REPORT_CN,
+              true);
+      assertThat(dry.dryRun()).isTrue();
+      assertThat(dry.planned()).hasSize(1);
+      assertThat(okDoc.raw().getDocument().getBody().xmlText()).isEqualTo(before);
+    } finally {
+      okDoc.close();
+    }
+  }
+
+  private static Map<String, Object> sampleOpForKind(String kind, String find, String replacement) {
+    if ("tracked.replace".equals(kind)) {
+      return op(
+          "op",
+          "tracked.replace",
+          "anchor",
+          "p0",
+          "find",
+          find,
+          "text",
+          replacement,
+          "author",
+          "甲");
+    }
+    if ("tracked.delete".equals(kind)) {
+      return op("op", "tracked.delete", "anchor", "p0", "find", find, "author", "甲");
+    }
+    if ("tracked.set_style".equals(kind)) {
+      return op(
+          "op", "tracked.set_style", "anchor", "p0", "find", find, "bold", true, "author", "甲");
+    }
+    return op("op", "replace_text", "anchor", "p0", "find", find, "text", replacement);
+  }
+
+  private static void assertBatchRejectedWithOpAndAnchor(
+      Document doc, List<Object> batch, String expectedOpTag, String expectedAnchor)
+      throws Exception {
+    String bodyBefore = doc.raw().getDocument().getBody().xmlText();
+    int relsBefore = doc.raw().getPackagePart().getRelationships().size();
+    int paragraphsBefore = doc.paragraphs().size();
+
+    for (boolean dryRun : new boolean[] {true, false}) {
+      assertThatThrownBy(() -> PatchEngine.apply(doc, batch, REPORT_CN, dryRun))
+          .as("dryRun=%s 应抛 PatchException", dryRun)
+          .isInstanceOf(PatchException.class)
+          .hasMessageContaining(expectedOpTag)
+          .hasMessageContaining(expectedAnchor);
+      assertThat(doc.paragraphs()).hasSize(paragraphsBefore);
+      assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyBefore);
+      assertThat(doc.raw().getPackagePart().getRelationships().size()).isEqualTo(relsBefore);
+    }
+  }
+
+  private static byte[] tinyPng() {
+    try {
+      java.awt.image.BufferedImage img =
+          new java.awt.image.BufferedImage(1, 1, java.awt.image.BufferedImage.TYPE_INT_RGB);
+      java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+      javax.imageio.ImageIO.write(img, "png", out);
+      return out.toByteArray();
+    } catch (java.io.IOException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private static void setEastAsia(Run run, String font) {
+    CTRPr rpr =
+        run.raw().getCTR().isSetRPr()
+            ? run.raw().getCTR().getRPr()
+            : run.raw().getCTR().addNewRPr();
+    CTFonts fonts = rpr.sizeOfRFontsArray() > 0 ? rpr.getRFontsArray(0) : rpr.addNewRFonts();
+    fonts.setEastAsia(font);
+  }
+
+  private static String fontEastAsia(Run run) {
+    CTRPr rpr = run.raw().getCTR().getRPr();
+    return rpr == null || rpr.sizeOfRFontsArray() == 0 ? null : rpr.getRFontsArray(0).getEastAsia();
+  }
+
+  private static byte[] saveBytes(Document doc) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    doc.save(out);
+    return out.toByteArray();
+  }
+
+  private static String reopenedText(Document doc) {
+    try (Document reopened = Docx.open(new ByteArrayInputStream(saveBytes(doc)))) {
+      return reopened.paragraph(0).text();
+    }
+  }
+
+  private static String trackedTextAfter(byte[] authored, boolean accept) {
+    try (Document doc = Docx.open(new ByteArrayInputStream(authored))) {
+      if (accept) {
+        doc.trackedChanges().acceptAll();
+      } else {
+        doc.trackedChanges().rejectAll();
+      }
+      byte[] resolved = saveBytes(doc);
+      try (Document reopened = Docx.open(new ByteArrayInputStream(resolved))) {
+        return reopened.paragraph(0).text();
+      }
+    }
+  }
+
+  // ==================== 切片 7 跨层验收 ====================
+
+  /** 枚举短字符串的所有合法 run 切分点（不拆代理对），普通与修订接受结果均与 Java String.replace 对照。 */
+  @Test
+  void legalRunSplitEnumerationMatchesJavaLiteralReplace() {
+    String[][] cases = {
+      {"aaaa", "aa", "b"},
+      {"aaaa", "a", "aa"}, // 替换词含查找词
+      {"ababa", "aba", "X"},
+      {"ababa", "ab", "aba"},
+      {"甲乙甲乙", "甲乙", "丙"},
+      {"甲乙甲乙", "甲乙", "甲乙甲"}, // 替换词含查找词且跨 run
+    };
+    int checkedSplits = 0;
+    for (String[] c : cases) {
+      String input = c[0];
+      String find = c[1];
+      String replacement = c[2];
+      String expected = input.replace(find, replacement);
+      for (int mask = 0; mask < (1 << (input.length() - 1)); mask++) {
+        List<Integer> cuts = legalCuts(input, mask);
+        try (Document doc = buildSplitParagraph(input, cuts)) {
+          PatchEngine.apply(
+              doc,
+              ops(op("op", "replace_text", "anchor", "p0", "find", find, "text", replacement)),
+              REPORT_CN,
+              false);
+          assertThat(reopenedText(doc))
+              .as("普通替换 input=%s mask=%s", input, mask)
+              .isEqualTo(expected);
+        }
+      }
+      checkedSplits += (1 << (input.length() - 1));
+
+      // 同一输入再验证修订路径接受后等价于 String.replace、拒绝后还原原文
+      for (int mask = 0; mask < (1 << (input.length() - 1)); mask++) {
+        List<Integer> cuts = legalCuts(input, mask);
+        try (Document doc = buildSplitParagraph(input, cuts)) {
+          PatchResult r =
+              PatchEngine.apply(
+                  doc,
+                  ops(
+                      op(
+                          "op",
+                          "tracked.replace",
+                          "anchor",
+                          "p0",
+                          "find",
+                          find,
+                          "text",
+                          replacement,
+                          "author",
+                          "枚举")),
+                  REPORT_CN,
+                  false);
+          assertThat(r.applied()).isEqualTo(1);
+          byte[] authored = saveBytes(doc);
+          assertThat(trackedTextAfter(authored, true)).isEqualTo(expected);
+          assertThat(trackedTextAfter(authored, false)).isEqualTo(input);
+        }
+      }
+    }
+    assertThat(checkedSplits).isEqualTo(8 + 8 + 16 + 16 + 8 + 8);
+
+    // 含代理对字符串：合法切分点不包含代理对中间
+    String emojiInput = "a😀a😀a";
+    String emojiExpected = emojiInput.replace("😀", "B");
+    for (int mask = 0; mask < (1 << (emojiInput.length() - 1)); mask++) {
+      List<Integer> cuts = legalCuts(emojiInput, mask);
+      try (Document doc = buildSplitParagraph(emojiInput, cuts)) {
+        PatchEngine.apply(
+            doc,
+            ops(op("op", "replace_text", "anchor", "p0", "find", "😀", "text", "B")),
+            REPORT_CN,
+            false);
+        assertThat(reopenedText(doc)).isEqualTo(emojiExpected);
+      }
+    }
+  }
+
+  private static List<Integer> legalCuts(String text, int mask) {
+    List<Integer> cuts = new ArrayList<>();
+    for (int i = 1; i < text.length(); i++) {
+      boolean splitPair =
+          Character.isHighSurrogate(text.charAt(i - 1)) && Character.isLowSurrogate(text.charAt(i));
+      if ((mask & (1 << (i - 1))) != 0 && !splitPair) {
+        cuts.add(i);
+      }
+    }
+    return cuts;
+  }
+
+  private static Document buildSplitParagraph(String input, List<Integer> cuts) {
+    Document doc = Docx.create();
+    Paragraph p = doc.addParagraph();
+    int from = 0;
+    for (int cut : cuts) {
+      p.addRun(input.substring(from, cut));
+      from = cut;
+    }
+    p.addRun(input.substring(from));
+    return doc;
+  }
+
+  /** 多处命中时，每处新文字继承该处命中起点 run 的样式（而非统一取第一处样式）。 */
+  @Test
+  void eachOccurrenceInheritsItsOwnHitStartStyle() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("目标").bold();
+      p.addRun("与").color("111111");
+      Run secondHit = p.addRun("目");
+      secondHit.underline().color("CC0000");
+      p.addRun("标").underline().color("CC0000");
+      p.addRun("尾");
+
+      PatchEngine.apply(
+          doc,
+          ops(op("op", "replace_text", "anchor", "p0", "find", "目标", "text", "新")),
+          REPORT_CN,
+          false);
+      assertThat(p.text()).isEqualTo("新与新尾");
+      assertThat(reopenedText(doc)).isEqualTo("新与新尾");
+
+      try (Document reopened = Docx.open(new ByteArrayInputStream(saveBytes(doc)))) {
+        Paragraph rp = reopened.paragraph(0);
+        List<Run> newRuns =
+            rp.runs().stream()
+                .filter(r -> r.text().equals("新"))
+                .collect(java.util.stream.Collectors.toList());
+        assertThat(newRuns).hasSize(2);
+        assertThat(newRuns.get(0).isBold()).isTrue();
+        assertThat(newRuns.get(0).isUnderline()).isFalse();
+        assertThat(newRuns.get(1).isBold()).isFalse();
+        assertThat(newRuns.get(1).isUnderline()).isTrue();
+        assertThat(newRuns.get(1).color()).isEqualTo("CC0000");
+      }
+    }
+  }
+
+  /** comment.add 与 replace_text 正反序组合（含重开后批注引用 run 已入缓存）均保留批注四处 ID 与完整覆盖。 */
+  @Test
+  void commentAddAndReplaceTextComposeInBothOrdersWithFourIds() throws Exception {
+    for (boolean commentFirst : new boolean[] {true, false}) {
+      try (Document doc = Docx.create()) {
+        Paragraph p = doc.addParagraph();
+        p.addRun("金额为").color("123456");
+        p.addRun("一");
+        p.addRun("百");
+        p.addRun("元。").italic();
+
+        Map<String, Object> commentOp =
+            op("op", "comment.add", "anchor", "p0", "text", "核对金额", "author", "批注员");
+        Map<String, Object> replaceOp =
+            op("op", "replace_text", "anchor", "p0", "find", "一百", "text", "**两**百");
+        PatchResult r =
+            commentFirst
+                ? PatchEngine.apply(doc, ops(commentOp, replaceOp), REPORT_CN, false)
+                : PatchEngine.apply(doc, ops(replaceOp, commentOp), REPORT_CN, false);
+        assertThat(r.applied()).isEqualTo(2);
+        assertThat(p.text()).isEqualTo("金额为两百元。");
+
+        byte[] saved = saveBytes(doc);
+        assertCommentFourIdsAndCoverage(saved, "金额为两百元。");
+
+        // 重开后（commentReference run 进入 POI 缓存）再替换末尾一次，仍保留批注结构
+        try (Document reopened = Docx.open(new ByteArrayInputStream(saved))) {
+          Paragraph rp = reopened.paragraph(0);
+          PatchEngine.apply(
+              reopened,
+              ops(op("op", "replace_text", "anchor", "p0", "find", "元。", "text", "圆。")),
+              REPORT_CN,
+              false);
+          assertThat(rp.text()).isEqualTo("金额为两百圆。");
+          assertCommentFourIdsAndCoverage(saveBytes(reopened), "金额为两百圆。");
+        }
+      }
+    }
+
+    // comment.add 在前、范围修订 tracked.replace 在后：同批也不应在执行期因引用 run 失败
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("金额为一百元");
+      PatchEngine.apply(
+          doc,
+          ops(
+              op("op", "comment.add", "anchor", "p0", "text", "请审", "author", "甲"),
+              op(
+                  "op",
+                  "tracked.replace",
+                  "anchor",
+                  "p0",
+                  "find",
+                  "一百",
+                  "text",
+                  "两百",
+                  "author",
+                  "乙")),
+          REPORT_CN,
+          false);
+      assertThat(trackedTextAfter(saveBytes(doc), true)).isEqualTo("金额为两百元");
+      assertThat(trackedTextAfter(saveBytes(doc), false)).isEqualTo("金额为一百元");
+      // 核对 4 处 ID 一致（未接受修订前不比较正文 r 拼接与全段 text()）
+      try (Document check = Docx.open(new ByteArrayInputStream(saveBytes(doc)))) {
+        var ctp = check.paragraph(0).raw().getCTP();
+        String cid = check.comments().list().get(0).id();
+        assertThat(String.valueOf(ctp.getCommentRangeStartArray(0).getId())).isEqualTo(cid);
+        assertThat(String.valueOf(ctp.getCommentRangeEndArray(0).getId())).isEqualTo(cid);
+      }
+    }
+  }
+
+  private static void acceptAllPropertyChanges(Document doc) {
+    applyAllPropertyChanges(doc, true);
+  }
+
+  private static void rejectAllPropertyChanges(Document doc) {
+    applyAllPropertyChanges(doc, false);
+  }
+
+  private static void applyAllPropertyChanges(Document doc, boolean accept) {
+    // N13：accept/reject 后句柄可能断连，按「重算 → 处理一条 → 重算」循环
+    while (true) {
+      var next =
+          doc.trackedChanges().list().stream()
+              .filter(
+                  c ->
+                      c.family()
+                          == io.github.nondirectional.docx.core.api.track.TrackedChangeFamily
+                              .PROPERTY)
+              .findFirst();
+      if (next.isEmpty()) {
+        break;
+      }
+      if (accept) {
+        doc.trackedChanges().acceptProperty(next.get().id());
+      } else {
+        doc.trackedChanges().rejectProperty(next.get().id());
+      }
+    }
+  }
+
+  private static void assertCommentFourIdsAndCoverage(byte[] docx, String expectedParagraphText)
+      throws Exception {
+    try (Document reopened = Docx.open(new ByteArrayInputStream(docx))) {
+      Paragraph p = reopened.paragraph(0);
+      assertThat(p.text()).isEqualTo(expectedParagraphText);
+      assertThat(reopened.comments().list()).hasSize(1);
+      String commentId = reopened.comments().list().get(0).id();
+      var ctp = p.raw().getCTP();
+      assertThat(ctp.sizeOfCommentRangeStartArray()).isEqualTo(1);
+      assertThat(ctp.sizeOfCommentRangeEndArray()).isEqualTo(1);
+      assertThat(String.valueOf(ctp.getCommentRangeStartArray(0).getId())).isEqualTo(commentId);
+      assertThat(String.valueOf(ctp.getCommentRangeEndArray(0).getId())).isEqualTo(commentId);
+
+      org.apache.xmlbeans.XmlCursor cur = ctp.newCursor();
+      StringBuilder directCovered = new StringBuilder();
+      boolean inRange = false;
+      int refCount = 0;
+      String refId = null;
+      try {
+        if (cur.toFirstChild()) {
+          do {
+            String local = cur.getName().getLocalPart();
+            if ("commentRangeStart".equals(local)) {
+              inRange = true;
+            } else if ("commentRangeEnd".equals(local)) {
+              inRange = false;
+            } else if ("r".equals(local)) {
+              var ctr =
+                  (org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR) cur.getObject();
+              if (ctr.sizeOfCommentReferenceArray() > 0) {
+                refCount++;
+                refId = String.valueOf(ctr.getCommentReferenceArray(0).getId());
+              } else if (inRange) {
+                for (int i = 0; i < ctr.sizeOfTArray(); i++) {
+                  directCovered.append(ctr.getTArray(i).getStringValue());
+                }
+              }
+            }
+          } while (cur.toNextSibling());
+        }
+      } finally {
+        cur.dispose();
+      }
+      assertThat(refCount).isEqualTo(1);
+      assertThat(refId).isEqualTo(commentId);
+      assertThat(directCovered.toString()).isEqualTo(expectedParagraphText);
+    }
+  }
+
+  /** set_style 与普通 replace_text 正反序组合：按顺序生效、新文字从执行期当前 run 读取样式。 */
+  @Test
+  void setStyleAndReplaceTextComposeInBothOrdersWithFinalStyleAndComment() throws Exception {
+    for (boolean styleFirst : new boolean[] {true, false}) {
+      try (Document doc = Docx.create()) {
+        Paragraph p = doc.addParagraph();
+        p.addRun("金额为");
+        p.addRun("一");
+        p.addRun("百");
+        p.addRun("元。");
+
+        Map<String, Object> styleOp =
+            op("op", "set_style", "anchor", "p0", "style", "body", "bold", true);
+        Map<String, Object> commentOp =
+            op("op", "comment.add", "anchor", "p0", "text", "组合批注", "author", "甲");
+        Map<String, Object> replaceOp =
+            op("op", "replace_text", "anchor", "p0", "find", "一百", "text", "两百");
+
+        if (styleFirst) {
+          PatchEngine.apply(doc, ops(styleOp, commentOp, replaceOp), REPORT_CN, false);
+        } else {
+          PatchEngine.apply(doc, ops(replaceOp, commentOp, styleOp), REPORT_CN, false);
+        }
+        assertThat(p.text()).isEqualTo("金额为两百元。");
+        byte[] bytes = saveBytes(doc);
+        assertCommentFourIdsAndCoverage(bytes, "金额为两百元。");
+        try (Document reopened = Docx.open(new ByteArrayInputStream(bytes))) {
+          Paragraph rp = reopened.paragraph(0);
+          for (Run r : rp.runs()) {
+            if (r.raw().getCTR().sizeOfCommentReferenceArray() > 0) {
+              continue; // 零宽批注引用 run 不是正文文字
+            }
+            assertThat(r.isBold()).as("所有正文 run 最终均为粗体").isTrue();
+            assertThat(fontEastAsia(r)).isEqualTo(REPORT_CN.bodyEastAsia());
+          }
+          assertThat(rp.runs()).extracting(Run::text).contains("两百");
+        }
+      }
+    }
+
+    // 仅用 set_style bold/italic（不带 style=body）正反序：未命中后缀与命中片段均保留组合后的样式
+    for (boolean styleFirst : new boolean[] {true, false}) {
+      try (Document doc = Docx.create()) {
+        doc.addParagraph("金额为一百元。");
+        Map<String, Object> styleOp =
+            op("op", "set_style", "anchor", "p0", "bold", true, "italic", true);
+        Map<String, Object> replaceOp =
+            op("op", "replace_text", "anchor", "p0", "find", "一百", "text", "**两**百");
+        if (styleFirst) {
+          PatchEngine.apply(doc, ops(styleOp, replaceOp), REPORT_CN, false);
+        } else {
+          PatchEngine.apply(doc, ops(replaceOp, styleOp), REPORT_CN, false);
+        }
+        try (Document reopened = Docx.open(new ByteArrayInputStream(saveBytes(doc)))) {
+          Paragraph rp = reopened.paragraph(0);
+          assertThat(rp.text()).isEqualTo("金额为两百元。");
+          assertThat(rp.run(0).isBold()).isTrue();
+          assertThat(rp.run(0).isItalic()).isTrue();
+        }
+      }
+    }
+  }
+
+  /** 跨 run 的 tracked.set_style 统一匹配：多处非重叠命中都生成属性修订，accept 生效、reject 恢复。 */
+  @Test
+  void trackedSetStyleAcrossRunSplitsAndMultipleMatches() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("重").bold();
+      p.addRun("点").italic();
+      p.addRun("甲");
+      p.addRun("重");
+      p.addRun("点");
+      p.addRun("乙");
+
+      PatchEngine.apply(
+          doc,
+          ops(
+              op(
+                  "op",
+                  "tracked.set_style",
+                  "anchor",
+                  "p0",
+                  "find",
+                  "重点",
+                  "italic",
+                  true,
+                  "author",
+                  "审查员")),
+          REPORT_CN,
+          false);
+      assertThat(p.text()).isEqualTo("重点甲重点乙");
+      byte[] bytes = saveBytes(doc);
+
+      try (Document acc = Docx.open(new ByteArrayInputStream(bytes))) {
+        acceptAllPropertyChanges(acc);
+        byte[] accepted = saveBytes(acc);
+        try (Document reopened = Docx.open(new ByteArrayInputStream(accepted))) {
+          Paragraph rp = reopened.paragraph(0);
+          assertThat(rp.text()).isEqualTo("重点甲重点乙");
+          assertThat(rp.runs())
+              .extracting(Run::isItalic)
+              .containsExactly(true, true, false, true, true, false);
+          assertThat(rp.runs())
+              .extracting(Run::isBold)
+              .containsExactly(true, false, false, false, false, false);
+        }
+      }
+      try (Document rej = Docx.open(new ByteArrayInputStream(bytes))) {
+        rejectAllPropertyChanges(rej);
+        byte[] rejected = saveBytes(rej);
+        try (Document reopened = Docx.open(new ByteArrayInputStream(rejected))) {
+          Paragraph rp = reopened.paragraph(0);
+          assertThat(rp.text()).isEqualTo("重点甲重点乙");
+          assertThat(rp.runs())
+              .extracting(Run::isItalic)
+              .containsExactly(false, true, false, false, false, false);
+        }
+      }
+    }
+  }
+
+  /** 用原生 POI XWPFDocument 交叉检查普通替换与修订接受/拒绝结果（非仅自读自）。 */
+  @Test
+  void poiXwpfCrossReferenceAfterPlainAndTrackedEdits() throws Exception {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("甲甲").bold();
+      PatchEngine.apply(
+          doc,
+          ops(op("op", "replace_text", "anchor", "p0", "find", "甲", "text", "乙")),
+          REPORT_CN,
+          false);
+      try (org.apache.poi.xwpf.usermodel.XWPFDocument poi =
+          new org.apache.poi.xwpf.usermodel.XWPFDocument(
+              new ByteArrayInputStream(saveBytes(doc)))) {
+        assertThat(poi.getParagraphArray(0).getText()).isEqualTo("乙乙");
+      }
+    }
+  }
+
   // ==================== fixture ====================
 
   private static Document sample() {
@@ -1877,18 +2874,6 @@ class PatchEngineTest {
       map.put(String.valueOf(pairs[i]), pairs[i + 1]);
     }
     return map;
-  }
-
-  /** 把段落的 run 拆成两半（制造跨 run 文本）。 */
-  private static final class Paragraph_Without_Helpers {
-
-    private static void split(io.github.nondirectional.docx.core.api.text.Paragraph paragraph) {
-      String text = paragraph.text();
-      paragraph.removeInlineElement(0);
-      int mid = text.length() / 2;
-      paragraph.addRun(text.substring(0, mid));
-      paragraph.addRun(text.substring(mid));
-    }
   }
 
   private static String eastAsia(io.github.nondirectional.docx.core.api.text.Run run) {

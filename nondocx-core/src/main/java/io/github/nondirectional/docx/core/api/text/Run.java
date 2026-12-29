@@ -232,6 +232,9 @@ public final class Run implements InlineElement {
    * <p>底层把本 run 迁入 {@code <w:del>}(删除旧文本),随后新建 {@code <w:ins>}(插入新文本),两者各自携带修订元数据(author / 自动 date
    * / 自动分配的 {@code w:id})。新插入 run 复制本 run 替换前的文本样式(六个内联样式属性),贴近「替换文本但保留格式」的直觉。
    *
+   * <p>替换在原 run 所在位置生成 {@code <w:del>(旧文本)} 紧跟 {@code <w:ins>(新文本)}（即 {@code r(前) -> del -> ins ->
+   * r(后)}）， 未改动的相邻 run 顺序与内容不变；新插入 run 深拷贝本 run 替换前的完整 {@code w:rPr}（含 eastAsia 字体槽等未建模属性）。
+   *
    * <p>替换后本 {@code Run} 已迁入 deletion 语义路径,不再是稳定的普通 live wrapper;请改用返回的新 run 继续操作。与 {@code
    * <w:trackChanges/>} 开关<b>正交</b>。
    *
@@ -255,40 +258,32 @@ public final class Run implements InlineElement {
       // run 未挂在段落上(罕见,如裸 CTR 构造的 Run),无法做 replacement。
       throw new java.util.NoSuchElementException("本 run 未挂在段落上,无法做 tracked replacement");
     }
-    // 替换前先捕获样式,用于复制到新插入 run(本 run 在 deletion 后样式不再可信)。
-    RunStyle snapshot = style();
+    // 替换前捕获完整 rPr 深拷贝（含 eastAsia 等槽位；不能用 font() 四槽同写覆盖 eastAsia）。
+    org.openxmlformats.schemas.wordprocessingml.x2006.main.CTRPr styleSource =
+        delegate.getCTR().getRPr() == null
+            ? null
+            : (org.openxmlformats.schemas.wordprocessingml.x2006.main.CTRPr)
+                delegate.getCTR().getRPr().copy();
     org.apache.poi.xwpf.usermodel.XWPFDocument doc = parent.getDocument();
     java.util.Calendar now = java.util.Calendar.getInstance();
     java.math.BigInteger baseId =
         io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.nextRevisionId(doc);
-    // 先 deletion,再 insertion;各用一个递增 w:id。
-    io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.addDeletion(
-        parent, delegate.getCTR(), author, now, baseId);
-    org.openxmlformats.schemas.wordprocessingml.x2006.main.CTRunTrackChange ins =
-        io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.addInsertion(
-            parent, newText, author, now, baseId.add(java.math.BigInteger.ONE));
-    XWPFRun inserted = new XWPFRun(ins.getRList().get(0), parent);
-    Run newRun = new Run(inserted);
-    // 复制替换前的文本样式到新插入 run。
-    if (snapshot.isBold()) {
-      newRun.bold();
+    // 先原位 deletion（返回已重取的活 del 句柄），再在 del 紧后定位 insertion；各用一个递增 w:id。
+    org.openxmlformats.schemas.wordprocessingml.x2006.main.CTRunTrackChange del =
+        io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.addDeletion(
+            parent, delegate.getCTR(), author, now, baseId);
+    java.math.BigInteger insertionId = baseId.add(java.math.BigInteger.ONE);
+    io.github.nondirectional.docx.core.internal.poi.TrackedChangeNodes.addInsertionAfter(
+        parent.getCTP(), del, styleSource, java.util.List.of(newText), author, now, insertionId);
+
+    // addInsertionAfter 经 moveXml 定位，返回的 ins 句柄可能断连——按 insertionId 重取活句柄。
+    for (org.openxmlformats.schemas.wordprocessingml.x2006.main.CTRunTrackChange candidate :
+        parent.getCTP().getInsList()) {
+      if (insertionId.equals(candidate.getId())) {
+        return new Run(new XWPFRun(candidate.getRList().get(0), parent));
+      }
     }
-    if (snapshot.isItalic()) {
-      newRun.italic();
-    }
-    if (snapshot.isUnderline()) {
-      newRun.underline();
-    }
-    if (snapshot.font() != null) {
-      newRun.font(snapshot.font());
-    }
-    if (snapshot.size() != null) {
-      newRun.fontSize(snapshot.size());
-    }
-    if (snapshot.color() != null) {
-      newRun.color(snapshot.color());
-    }
-    return newRun;
+    throw new IllegalStateException("tracked replacement 的插入修订在定位后找不到（不应发生）");
   }
 
   /**

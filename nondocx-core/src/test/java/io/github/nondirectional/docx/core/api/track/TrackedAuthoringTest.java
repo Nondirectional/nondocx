@@ -618,6 +618,215 @@ class TrackedAuthoringTest {
     }
   }
 
+  // ---------- 首期保真回归：F1 / F2（整 run 修订原位与可逆性） ----------
+
+  /** F1：段中整 run replaceTracked 必须原位生成 del+ins，接受与拒绝分别得到目标句和原句。 */
+  @Test
+  void wholeRunReplaceTrackedKeepsPositionAuthorAndFullStyle() throws Exception {
+    byte[] authored;
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      Run prefix = p.addRun("金额为");
+      prefix.bold();
+      Run middle = p.addRun("一百");
+      middle.italic().color("C00000");
+      var rpr = middle.raw().getCTR().getRPr();
+      var fonts = rpr.sizeOfRFontsArray() > 0 ? rpr.getRFontsArray(0) : rpr.addNewRFonts();
+      fonts.setEastAsia("宋体");
+      fonts.setAscii("Times New Roman");
+      Run suffix = p.addRun("元。");
+      suffix.underline();
+
+      Run inserted = middle.replaceTracked("审阅者", "两百");
+      assertThat(inserted.text()).isEqualTo("两百");
+      // 目标位置必须是 r(前) -> del(一百) -> ins(两百) -> r(后)，不能落到段末
+      assertThat(childLocalNames(p.raw().getCTP())).containsExactly("r", "del", "ins", "r");
+      // 完整 rPr 继承（含 eastAsia 字体槽与颜色），相邻 run 格式不被污染
+      assertThat(inserted.isItalic()).isTrue();
+      assertThat(inserted.isBold()).isFalse();
+      assertThat(inserted.fontEastAsia()).isEqualTo("宋体");
+      assertThat(inserted.color()).isEqualTo("C00000");
+      assertThat(prefix.isBold()).isTrue();
+      assertThat(suffix.isUnderline()).isTrue();
+      authored = toBytes(doc);
+    }
+
+    // XML 中 del 的 delText 与 ins 的 t 都在段中原位，作者保留
+    try (Document check = Docx.open(new java.io.ByteArrayInputStream(authored))) {
+      assertThat(check.trackedChanges().list()).hasSize(2);
+      assertThat(check.trackedChanges().list())
+          .extracting(TrackedChange::author)
+          .containsOnly("审阅者");
+      assertThat(check.trackedChanges().list())
+          .extracting(c -> ((TextChangeDetails) c.details()).text())
+          .containsExactlyInAnyOrder("一百", "两百");
+    }
+
+    assertThat(acceptAndReopen(authored)).isEqualTo("金额为两百元。");
+    assertThat(rejectAndReopen(authored)).isEqualTo("金额为一百元。");
+
+    try (Document accepted = Docx.open(new java.io.ByteArrayInputStream(authored))) {
+      accepted.trackedChanges().acceptAll();
+      byte[] bytes = toBytes(accepted);
+      try (Document reopened = Docx.open(new java.io.ByteArrayInputStream(bytes))) {
+        assertThat(reopened.paragraph(0).text()).isEqualTo("金额为两百元。");
+        assertThat(reopened.paragraph(0).runs())
+            .extracting(Run::text)
+            .containsExactly("金额为", "两百", "元。");
+        assertThat(reopened.paragraph(0).run(0).isBold()).isTrue();
+        assertThat(reopened.paragraph(0).run(1).isItalic()).isTrue();
+        assertThat(reopened.paragraph(0).run(1).fontEastAsia()).isEqualTo("宋体");
+        assertThat(reopened.paragraph(0).run(2).isUnderline()).isTrue();
+      }
+    }
+  }
+
+  /** F2：段中整 run addDeletion 原位生成 del，accept 删除目标，reject 恢复原顺序。 */
+  @Test
+  void wholeRunAddDeletionKeepsPositionOnAcceptAndReject() throws Exception {
+    byte[] authored;
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("金额为");
+      Run middle = p.addRun("一百").bold();
+      p.addRun("元。");
+      p.addDeletion("审阅者", middle);
+      assertThat(childLocalNames(p.raw().getCTP())).containsExactly("r", "del", "r");
+      assertThat(p.text()).isEqualTo("金额为元。");
+      authored = toBytes(doc);
+    }
+    assertThat(acceptAndReopen(authored)).isEqualTo("金额为元。");
+    assertThat(rejectAndReopen(authored)).isEqualTo("金额为一百元。");
+
+    try (Document rejected = Docx.open(new java.io.ByteArrayInputStream(authored))) {
+      rejected.trackedChanges().rejectAll();
+      byte[] bytes = toBytes(rejected);
+      try (Document reopened = Docx.open(new java.io.ByteArrayInputStream(bytes))) {
+        assertThat(reopened.paragraph(0).runs())
+            .extracting(Run::text)
+            .containsExactly("金额为", "一百", "元。");
+        assertThat(reopened.paragraph(0).run(1).isBold()).isTrue();
+      }
+    }
+  }
+
+  /** 整 run 删除保留多个 w:t 与 w:tab 的相对顺序和 xml:space，reject 后逐一还原。 */
+  @Test
+  void wholeRunDeletionPreservesMultiTextTabAndEmptyRunsOnReject() throws Exception {
+    byte[] authored;
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("前");
+      Run complex = p.addRun(" 甲").bold();
+      complex.raw().getCTR().addNewTab();
+      var t2 = complex.raw().getCTR().addNewT();
+      t2.setStringValue("乙 ");
+      t2.setSpace(org.apache.xmlbeans.impl.xb.xmlschema.SpaceAttribute.Space.PRESERVE);
+      p.addRun(); // 空 run 也必须可整 run 标记删除
+      p.addRun("后");
+
+      p.addDeletion("甲", complex);
+      // 拒绝恢复前原 run 已迁走，这里记录含 tab 的目标结构用于拒绝后核对
+      authored = toBytes(doc);
+    }
+    try (Document rejected = Docx.open(new java.io.ByteArrayInputStream(authored))) {
+      assertThat(rejected.trackedChanges().rejectAll()).isEqualTo(1);
+      byte[] bytes = toBytes(rejected);
+      try (Document reopened = Docx.open(new java.io.ByteArrayInputStream(bytes))) {
+        Paragraph p = reopened.paragraph(0);
+        assertThat(p.text()).isEqualTo("前 甲\t乙 后");
+        // 中间恢复出的 run 内子元素顺序必须是 t, tab, t
+        assertThat(childLocalNames(p.raw().getCTP())).containsExactly("r", "r", "r", "r");
+        var middleCtr = p.raw().getCTP().getRArray(1);
+        List<String> runChildren = new ArrayList<>();
+        org.apache.xmlbeans.XmlCursor cur = middleCtr.newCursor();
+        try {
+          if (cur.toFirstChild()) {
+            do {
+              runChildren.add(cur.getName().getLocalPart());
+            } while (cur.toNextSibling());
+          }
+        } finally {
+          cur.dispose();
+        }
+        assertThat(runChildren).containsExactly("rPr", "t", "tab", "t");
+        assertThat(p.run(1).isBold()).isTrue();
+        assertThat(middleCtr.getTArray(0).getSpace())
+            .isEqualTo(org.apache.xmlbeans.impl.xb.xmlschema.SpaceAttribute.Space.PRESERVE);
+        assertThat(middleCtr.getTArray(1).getSpace())
+            .isEqualTo(org.apache.xmlbeans.impl.xb.xmlschema.SpaceAttribute.Space.PRESERVE);
+      }
+    }
+  }
+
+  /** 同段多笔旧整 run 调用互不影响（句柄不失效、不漂移）。 */
+  @Test
+  void multipleWholeRunCallsOnSameParagraphDoNotInvalidateSiblings() throws Exception {
+    for (boolean reverse : new boolean[] {false, true}) {
+      byte[] authored;
+      try (Document doc = Docx.create()) {
+        Paragraph p = doc.addParagraph();
+        Run first = p.addRun("旧A");
+        p.addRun("B");
+        Run last = p.addRun("旧C");
+        if (reverse) {
+          last.replaceTracked("甲", "新C");
+          first.replaceTracked("甲", "新A");
+        } else {
+          first.replaceTracked("甲", "新A");
+          last.replaceTracked("甲", "新C");
+        }
+        authored = toBytes(doc);
+      }
+      assertThat(acceptAndReopen(authored)).isEqualTo("新AB新C");
+      assertThat(rejectAndReopen(authored)).isEqualTo("旧AB旧C");
+
+      byte[] deleted;
+      try (Document doc2 = Docx.create()) {
+        Paragraph p2 = doc2.addParagraph();
+        Run r0 = p2.addRun("甲");
+        Run r1 = p2.addRun("乙");
+        p2.addRun("丙");
+        if (reverse) {
+          p2.addDeletion("乙", r1);
+          p2.addDeletion("乙", r0);
+        } else {
+          p2.addDeletion("乙", r0);
+          p2.addDeletion("乙", r1);
+        }
+        deleted = toBytes(doc2);
+      }
+      assertThat(acceptAndReopen(deleted)).isEqualTo("丙");
+      assertThat(rejectAndReopen(deleted)).isEqualTo("甲乙丙");
+    }
+  }
+
+  private static byte[] toBytes(Document doc) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    doc.save(out);
+    return out.toByteArray();
+  }
+
+  private static String acceptAndReopen(byte[] source) throws Exception {
+    try (Document doc = Docx.open(new java.io.ByteArrayInputStream(source))) {
+      doc.trackedChanges().acceptAll();
+      byte[] accepted = toBytes(doc);
+      try (Document reopened = Docx.open(new java.io.ByteArrayInputStream(accepted))) {
+        return reopened.paragraph(0).text();
+      }
+    }
+  }
+
+  private static String rejectAndReopen(byte[] source) throws Exception {
+    try (Document doc = Docx.open(new java.io.ByteArrayInputStream(source))) {
+      doc.trackedChanges().rejectAll();
+      byte[] rejected = toBytes(doc);
+      try (Document reopened = Docx.open(new java.io.ByteArrayInputStream(rejected))) {
+        return reopened.paragraph(0).text();
+      }
+    }
+  }
+
   // ---------- fixture ----------
 
   /** 一个空段落的新文档。 */

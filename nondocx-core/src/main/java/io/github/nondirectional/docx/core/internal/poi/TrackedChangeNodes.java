@@ -280,20 +280,21 @@ public final class TrackedChangeNodes {
    * <p>类型转换本身是原地操作、不产生断连;尾部刷新属 reject 分支的防御性修复(若所在段缓存此前已被别的手术悬空,顺手修好)。
    */
   private static void restoreDelTextToT(XWPFDocument document, CTRunTrackChange wrapper) {
+    org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP owner = ownerParagraphCtp(wrapper);
+    // 原地改元素名（delText -> t），不追加到 run 末尾：保留多个 delText 的先后顺序，
+    // 以及与 w:tab/w:br 的相对位置，同时保留 xml:space 属性且不产生 moveXml 断连。
     for (CTR r : wrapper.getRList()) {
-      for (int i = r.sizeOfDelTextArray() - 1; i >= 0; i--) {
-        CTText source = r.getDelTextArray(i);
-        String s = source.getStringValue();
-        org.apache.xmlbeans.impl.xb.xmlschema.SpaceAttribute.Space.Enum space = source.getSpace();
-        r.removeDelText(i);
-        CTText t = r.addNewT();
-        t.setStringValue(s == null ? "" : s);
-        if (space != null) {
-          t.setSpace(space);
+      java.util.List<CTText> deletedNodes = new java.util.ArrayList<>(r.getDelTextList());
+      for (CTText delText : deletedNodes) {
+        XmlCursor c = delText.newCursor();
+        try {
+          c.setName(DELTEXT_TO_T_QNAME);
+        } finally {
+          c.dispose();
         }
       }
     }
-    refreshOwnerParagraph(document, ownerParagraphCtp(wrapper));
+    refreshOwnerParagraph(document, owner);
   }
 
   // ---------- 手术后 POI 段落包装缓存修复 ----------
@@ -448,14 +449,21 @@ public final class TrackedChangeNodes {
     }
   }
 
+  private static final String W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  private static final javax.xml.namespace.QName DELTEXT_TO_T_QNAME =
+      new javax.xml.namespace.QName(W_NS, "t");
+  private static final javax.xml.namespace.QName T_TO_DELTEXT_QNAME =
+      new javax.xml.namespace.QName(W_NS, "delText");
+
   /**
-   * 把段落中一个<b>已有</b>的普通 run 显式标记为 tracked deletion(删除)。
+   * 把段落中一个<b>已有</b>的普通 run 在原位置显式标记为 tracked deletion(删除)。
    *
-   * <p>OOXML 形态:在 {@code <w:p>} 下新建 {@code <w:del>},把目标 run 的 {@code <w:t>} 转成 {@code
-   * <w:delText>}(被删文本才用 delText,见 N12),并把该 {@code <w:r>} 从段落直接子位置迁入 {@code <w:del>} 内部。
+   * <p>OOXML 形态:在原目标 run 所在位置生成 {@code <w:del>}(即 {@code r(前) -> del(r) -> r(后)}, 不挪到段末),把目标 run
+   * 的每个 {@code <w:t>} 原地改名为 {@code <w:delText>}(保留多个文本节点、{@code w:tab} 等子元素的相对顺序与 {@code
+   * xml:space}),再把该 {@code <w:r>} 迁入 {@code <w:del>} 内部。支持含 {@code w:tab} 或空内容的整 run。
    *
-   * <p>迁移用 {@link XmlCursor}:把 {@code <w:del>} cursor 下移到结束 token({@code toEndToken} 指向其内部末尾),再
-   * {@code moveXml} 目标 run 至该位置——这样 run 成为 {@code <w:del>} 的子节点。详见 N14。
+   * <p>注意 {@code moveXml} 会让被移动的句柄断连:{@code <w:del>} 先移到目标 run 之前,随后按 {@code w:id} 重取活句柄,再把目标 run
+   * 迁入其中。
    *
    * <p><b>手术后缓存修复。</b> {@code moveXml} 迁移的是段落<b>直接子</b> run——它已在 POI 段落缓存里被包成 {@code XWPFRun}(open
    * 时固化,或 {@code createRun} 时登记),迁入 {@code <w:del>} 的瞬间其句柄即断连,此后 live 读该段落必抛 {@code
@@ -483,30 +491,82 @@ public final class TrackedChangeNodes {
     java.util.Objects.requireNonNull(date, "date");
     java.util.Objects.requireNonNull(revisionId, "revisionId");
     org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP p = paragraph.getCTP();
-    // 先建 <w:del>,再把目标 run 迁入(注意:迁入前目标 run 仍在段落直接子位置)
+    // 仅处理段落直接子 run，避免把已嵌套在修订包装内的 run 再包一层 del。
+    XmlCursor parentCheck = targetRun.newCursor();
+    boolean directChild;
+    try {
+      directChild =
+          parentCheck.toParent()
+              && parentCheck.getName() != null
+              && W_NS.equals(parentCheck.getName().getNamespaceURI())
+              && "p".equals(parentCheck.getName().getLocalPart());
+    } finally {
+      parentCheck.dispose();
+    }
+    if (!directChild || !isDirectRChildOf(p, targetRun)) {
+      throw new IllegalArgumentException("目标 run 不是段落的直接子 run，无法原位标记为 tracked deletion");
+    }
+
+    // 1) 先把目标 run 的 t 原地改名为 delText（顺序、tab 位置、xml:space 全部保留）。
+    java.util.List<CTText> textNodes = new java.util.ArrayList<>(targetRun.getTList());
+    for (CTText t : textNodes) {
+      XmlCursor tc = t.newCursor();
+      try {
+        tc.setName(T_TO_DELTEXT_QNAME);
+      } finally {
+        tc.dispose();
+      }
+    }
+
+    // 2) 建 <w:del> 并移到目标 run 紧前（原位置），再按 id 重取活句柄（moveXml 后原句柄断连）。
     CTRunTrackChange del = p.addNewDel();
     del.setId(revisionId);
     del.setAuthor(author);
     del.setDate(date);
-    // t → delText(被删文本用 delText)
-    for (int i = targetRun.sizeOfTArray() - 1; i >= 0; i--) {
-      String s = targetRun.getTArray(i).getStringValue();
-      targetRun.removeT(i);
-      targetRun.addNewDelText().setStringValue(s == null ? "" : s);
+    XmlCursor delMove = del.newCursor();
+    XmlCursor targetAnchor = targetRun.newCursor();
+    try {
+      delMove.moveXml(targetAnchor);
+    } finally {
+      delMove.dispose();
+      targetAnchor.dispose();
     }
-    // 把目标 run 迁入 <w:del> 内部末尾
-    XmlCursor delCur = del.newCursor();
+
+    // 3) 把目标 run 迁入原位 <w:del> 内部末尾。
+    CTRunTrackChange liveDel = delByRevisionId(p, revisionId);
+    XmlCursor delEnd = liveDel.newCursor();
     XmlCursor runCur = targetRun.newCursor();
     try {
-      delCur.toEndToken();
-      runCur.moveXml(delCur);
+      delEnd.toEndToken();
+      runCur.moveXml(delEnd);
     } finally {
-      delCur.dispose();
+      delEnd.dispose();
       runCur.dispose();
     }
+
     // 手术后修复 POI 段落包装缓存:被迁走的直接子 run 在缓存里的旧句柄已断连(见方法 Javadoc)。
     org.apache.poi.xwpf.usermodel.XWPFParagraphCacheBridge.refreshIfDisconnected(paragraph);
-    return del;
+    return delByRevisionId(p, revisionId);
+  }
+
+  private static boolean isDirectRChildOf(
+      org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP p, CTR targetRun) {
+    for (CTR candidate : p.getRList()) {
+      if (candidate == targetRun) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static CTRunTrackChange delByRevisionId(
+      org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP p, java.math.BigInteger id) {
+    for (CTRunTrackChange candidate : p.getDelList()) {
+      if (id.equals(candidate.getId())) {
+        return candidate;
+      }
+    }
+    throw new IllegalStateException("tracked deletion 的删除修订在定位后找不到（不应发生）");
   }
 
   /**

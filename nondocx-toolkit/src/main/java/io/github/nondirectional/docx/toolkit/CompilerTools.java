@@ -257,8 +257,9 @@ public final class CompilerTools extends ToolkitToolContext {
       description =
           "对当前文档应用一批原子编辑 ops。锚点是 read_document 输出的短 ID（pN=段落，tN=表格）。"
               + "op 类型：insert（position=before/after/start/end + block=Markdown 块，含表格时仅 end）、"
-              + "replace_text（anchor+find+text，段落内精确子串；text 支持行内标记 **粗体**/*斜体*/`代码`/<u>下划线</u>，"
-              + "如把「结论」换成加粗：text=**结论：通过**）、delete（anchor 段落）、"
+              + "replace_text（anchor+find+text，段落内精确子串；同段全部非重叠命中从左到右匹配后统一替换，重复文本会全部替换；"
+              + "text 支持行内标记 **粗体**/*斜体*/`代码`/<u>下划线</u>，如把「结论」换成加粗：text=**结论：通过**；"
+              + "跨 run 保留前后缀与字符属性，不再整段重建）、delete（anchor 段落）、"
               + "set_style（anchor + style=body/heading 或 align/line_spacing/bold/italic，"
               + "bold/italic 是整段字符格式）、"
               + "table.set_cell（anchor+row+col+text）、table.add_row（anchor+cells）、"
@@ -273,7 +274,7 @@ public final class CompilerTools extends ToolkitToolContext {
               + "comment.add（批注，anchor+text+author 必传，给整段加范围批注，不改正文）、"
               + "comment.reply（回复批注，comment_id+text+author 必传：comment_id 取 read_document 批注行的 #N，"
               + "只允许回复根批注、不占 anchor、不改正文）。"
-              + "先校验全部 op 再写入：任一 op 非法则整体拒绝、零改动。"
+              + "先校验全部 op 再写入：任一 op 非法或段落含超链接/图片/域/既有修订、目标带 rPrChange 导致无法安全切片则整体拒绝、零改动（预演与正式一致）。"
               + "每个段落锚点一批里至多一个改文本 op（tracked.*/replace_text），要改多处请拆两次调用。"
               + "多步编辑优先用它一次表达，不要逐段调用。dry_run=true 只返回计划。"
               + "结果自带质量检查反馈（qualityIssues，提示性，除非用户要求排版规范无需处理）。")

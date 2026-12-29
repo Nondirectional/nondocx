@@ -739,6 +739,102 @@ class DocxToolkitBatchTest {
     assertThat(result).contains("成功 2 条,失败 0 条");
     // 两次替换各产出 del+ins,共 4 条修订。
     assertThat(tk.trackedChangeQuery.listTrackedChanges(docId)).contains("共 4 条修订");
+    // 首期补齐：不仅看返回串与修订数，还验证接受/拒绝后的真实文字顺序
+    assertThat(acceptAndReopenParagraph(tk, docId)).isEqualTo("新AB新C");
+    assertThat(rejectAndReopenParagraph(tk, docId)).isEqualTo("旧AB旧C");
+  }
+
+  @Test
+  void wholeRunLegacyToolsKeepOrderForReverseBatchAndSpecialRuns(@TempDir Path tmp)
+      throws Exception {
+    // 1) 反向输入顺序替换同段首尾 run
+    Path file = tmp.resolve("reverse-rep.docx");
+    try (Document doc = Docx.create()) {
+      var p = doc.addParagraph();
+      p.addRun("旧A");
+      p.addRun("B");
+      p.addRun("旧C");
+      doc.save(file);
+    }
+    DocxToolkit tk = new DocxToolkit();
+    String docId =
+        io.github.nondirectional.docx.toolkit.ToolTestSupport.extractDocId(
+            tk.session.openDocx(file.toAbsolutePath().toString()));
+    Map<String, Object> e2 = runEdit(0, 2);
+    e2.put("new_text", "新C");
+    Map<String, Object> e0 = runEdit(0, 0);
+    e0.put("new_text", "新A");
+    String result = tk.trackedChangeAuthoring.replaceRunTracked(docId, "甲", List.of(e2, e0));
+    assertThat(result).contains("成功 2 条,失败 0 条");
+    assertThat(acceptAndReopenParagraph(tk, docId)).isEqualTo("新AB新C");
+    assertThat(rejectAndReopenParagraph(tk, docId)).isEqualTo("旧AB旧C");
+
+    // 2) 同段多 run 删除（正序输入也由快照右到左执行）
+    Path delFile = tmp.resolve("multi-del.docx");
+    try (Document doc = Docx.create()) {
+      var p = doc.addParagraph();
+      p.addRun("旧A");
+      p.addRun("B");
+      p.addRun("旧C");
+      doc.save(delFile);
+    }
+    String delDocId =
+        io.github.nondirectional.docx.toolkit.ToolTestSupport.extractDocId(
+            tk.session.openDocx(delFile.toAbsolutePath().toString()));
+    String delResult =
+        tk.trackedChangeAuthoring.deleteRunTracked(
+            delDocId, "甲", List.of(runEdit(0, 0), runEdit(0, 2)));
+    assertThat(delResult).contains("成功 2 条,失败 0 条");
+    assertThat(acceptAndReopenParagraph(tk, delDocId)).isEqualTo("B");
+    assertThat(rejectAndReopenParagraph(tk, delDocId)).isEqualTo("旧AB旧C");
+
+    // 3) 旧 run_index 模式对含 tab 的 run 与空 run 保留整 run 迁移语义
+    Path specialFile = tmp.resolve("special-runs.docx");
+    try (Document doc = Docx.create()) {
+      var p = doc.addParagraph();
+      p.addRun("前");
+      var tabRun = p.addRun("甲");
+      tabRun.raw().getCTR().addNewTab();
+      var t2 = tabRun.raw().getCTR().addNewT();
+      t2.setStringValue("乙");
+      p.addRun(); // run_index=2：空 run
+      p.addRun("后"); // run_index=3
+      doc.save(specialFile);
+    }
+    String specialId =
+        io.github.nondirectional.docx.toolkit.ToolTestSupport.extractDocId(
+            tk.session.openDocx(specialFile.toAbsolutePath().toString()));
+    String spResult =
+        tk.trackedChangeAuthoring.deleteRunTracked(
+            specialId, "甲", List.of(runEdit(0, 2), runEdit(0, 1)));
+    assertThat(spResult).contains("成功 2 条,失败 0 条");
+    assertThat(acceptAndReopenParagraph(tk, specialId)).isEqualTo("前后");
+    assertThat(rejectAndReopenParagraph(tk, specialId)).isEqualTo("前甲\t乙后");
+  }
+
+  private static String acceptAndReopenParagraph(DocxToolkit tk, String docId) {
+    return reviseAndReopenParagraph(tk, docId, true);
+  }
+
+  private static String rejectAndReopenParagraph(DocxToolkit tk, String docId) {
+    return reviseAndReopenParagraph(tk, docId, false);
+  }
+
+  private static String reviseAndReopenParagraph(DocxToolkit tk, String docId, boolean accept) {
+    java.io.ByteArrayOutputStream initial = new java.io.ByteArrayOutputStream();
+    tk.session.getDocument(docId).save(initial);
+    try (Document copy = Docx.open(new java.io.ByteArrayInputStream(initial.toByteArray()))) {
+      if (accept) {
+        copy.trackedChanges().acceptAll();
+      } else {
+        copy.trackedChanges().rejectAll();
+      }
+      java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+      copy.save(out);
+      try (Document reopened = Docx.open(new java.io.ByteArrayInputStream(out.toByteArray()))) {
+        return reopened.paragraph(0).text();
+      }
+    }
   }
 
   @Test

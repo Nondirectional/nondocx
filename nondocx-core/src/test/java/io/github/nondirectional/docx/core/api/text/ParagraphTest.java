@@ -5,9 +5,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.github.nondirectional.docx.core.Docx;
 import io.github.nondirectional.docx.core.api.Document;
+import io.github.nondirectional.docx.core.api.exception.DocxOperationException;
+import io.github.nondirectional.docx.core.api.exception.UnsupportedFeatureException;
 import io.github.nondirectional.docx.core.api.style.Alignment;
 import io.github.nondirectional.docx.core.api.style.HeadingLevel;
+import io.github.nondirectional.docx.core.api.style.RunStyle;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -230,5 +237,296 @@ class ParagraphTest {
     p.addRun("only");
     assertThatThrownBy(() -> p.copyRun(1)).isInstanceOf(IndexOutOfBoundsException.class);
     assertThatThrownBy(() -> p.copyRun(-1)).isInstanceOf(IndexOutOfBoundsException.class);
+  }
+
+  // ---------- 首期：validateTextRange / replaceRange ----------
+
+  @Test
+  void validateTextRangeIsReadOnlyAndValidatesBoundsAndSurrogates() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph("A😀 B"); // A=0, 高代理=1, 低代理=2, 空格=3, B=4
+      String beforeXml = p.raw().getCTP().xmlText();
+
+      p.validateTextRange(1, 3); // 完整 emoji
+      p.validateTextRange(0, 5);
+      assertThat(p.raw().getCTP().xmlText()).isEqualTo(beforeXml);
+      assertThat(doc.trackedChanges().list()).isEmpty();
+
+      int[][] bad = {{-1, 2}, {0, 0}, {3, 2}, {0, 6}, {1, 2}, {2, 4}};
+      for (int[] range : bad) {
+        assertThatThrownBy(() -> p.validateTextRange(range[0], range[1]))
+            .isInstanceOf(DocxOperationException.class);
+        assertThatThrownBy(() -> p.replaceRange(range[0], range[1], "x"))
+            .isInstanceOf(DocxOperationException.class);
+        assertThatThrownBy(() -> p.replaceRange(range[0], range[1], List.of("x")))
+            .isInstanceOf(DocxOperationException.class);
+        assertThat(p.raw().getCTP().xmlText()).isEqualTo(beforeXml);
+      }
+
+      // 参数先校验、零写入
+      assertThatThrownBy(() -> p.replaceRange(0, 1, (String) null))
+          .isInstanceOf(DocxOperationException.class);
+      assertThatThrownBy(() -> p.replaceRange(0, 1, "")).isInstanceOf(DocxOperationException.class);
+      assertThatThrownBy(() -> p.replaceRange(0, 1, (List<String>) null))
+          .isInstanceOf(DocxOperationException.class);
+      assertThatThrownBy(() -> p.replaceRange(0, 1, List.of()))
+          .isInstanceOf(DocxOperationException.class);
+      assertThatThrownBy(() -> p.replaceRange(0, 1, Arrays.asList("a", null)))
+          .isInstanceOf(DocxOperationException.class);
+      assertThatThrownBy(() -> p.replaceRange(0, 1, List.of("a", "")))
+          .isInstanceOf(DocxOperationException.class);
+      assertThat(p.text()).isEqualTo("A😀 B");
+      assertThat(p.raw().getCTP().xmlText()).isEqualTo(beforeXml);
+    }
+  }
+
+  @Test
+  void replaceRangeSingleRunInPlaceKeepsWrapperAndStyle() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      Run r = p.addRun("金额为一百元。").italic().color("123456");
+      setEastAsia(r, "宋体");
+      Object rawBefore = r.raw();
+
+      Run returned = p.replaceRange(3, 5, "两百");
+      assertThat(returned.raw()).isSameAs(rawBefore);
+      assertThat(returned.text()).isEqualTo("金额为两百元。"); // 可能含未命中前后缀
+      assertThat(p.runs()).hasSize(1);
+      assertThat(p.text()).isEqualTo("金额为两百元。");
+      assertThat(returned.isItalic()).isTrue();
+      assertThat(returned.color()).isEqualTo("123456");
+      assertThat(returned.fontEastAsia()).isEqualTo("宋体");
+      assertThat(reopenText(doc)).isEqualTo("金额为两百元。");
+    }
+  }
+
+  @Test
+  void replaceRangeCrossRunListSeparatesPiecesAndPreservesOutsideRefs() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      Run prefix = p.addRun("前").bold();
+      prefix.color("112233");
+      setEastAsia(prefix, "黑体");
+      Run hitStart = p.addRun("一").italic().underline().color("C00000").fontSize(13);
+      setEastAsia(hitStart, "宋体");
+      Run hitEnd = p.addRun("百").bold();
+      setEastAsia(hitEnd, "楷体");
+      Run suffix = p.addRun("后").italic();
+
+      Object prefixRaw = prefix.raw();
+      Object suffixRaw = suffix.raw();
+      int start = p.text().indexOf("一百");
+      List<Run> pieces = p.replaceRange(start, start + 2, List.of("两", "百"));
+
+      assertThat(pieces).hasSize(2);
+      assertThat(p.text()).isEqualTo("前两百后");
+      assertThat(pieces.get(0).text()).isEqualTo("两");
+      assertThat(pieces.get(1).text()).isEqualTo("百");
+      assertThat(pieces.get(0).raw()).isNotSameAs(pieces.get(1).raw());
+
+      // 每片继承命中起点（一）的完整 rPr，不受前缀粗体或末片加粗影响
+      for (Run piece : pieces) {
+        assertThat(piece.isItalic()).isTrue();
+        assertThat(piece.isUnderline()).isTrue();
+        assertThat(piece.isBold()).isFalse();
+        assertThat(piece.color()).isEqualTo("C00000");
+        assertThat(piece.fontSize()).isEqualTo(13);
+        assertThat(piece.fontEastAsia()).isEqualTo("宋体");
+      }
+
+      // 给第一片加粗改色不影响第二片与前后缀
+      pieces.get(0).bold().color("00AA00");
+      assertThat(pieces.get(1).isBold()).isFalse();
+      assertThat(pieces.get(1).color()).isEqualTo("C00000");
+      assertThat(prefix.isBold()).isTrue();
+      assertThat(prefix.color()).isEqualTo("112233");
+      assertThat(suffix.isItalic()).isTrue();
+      assertThat(suffix.isBold()).isFalse();
+
+      // 范围外独立 run 的底层 XWPFRun 与既有 Run 句柄身份保持，仍可读写
+      assertThat(prefix.raw()).isSameAs(prefixRaw);
+      assertThat(suffix.raw()).isSameAs(suffixRaw);
+      assertThat(p.raw().getRuns()).anyMatch(x -> x == prefixRaw);
+      assertThat(p.raw().getRuns()).anyMatch(x -> x == suffixRaw);
+      suffix.text("尾");
+      assertThat(p.text()).isEqualTo("前两百尾");
+
+      assertThat(reopenText(doc)).isEqualTo("前两百尾");
+      try (Document reopened = Docx.open(new ByteArrayInputStream(toBytes(doc)))) {
+        Paragraph rp = reopened.paragraph(0);
+        assertThat(rp.runs()).extracting(Run::text).containsExactly("前", "两", "百", "尾");
+        assertThat(rp.run(0).isBold()).isTrue();
+        assertThat(rp.run(1).isBold()).isTrue();
+        assertThat(rp.run(2).isBold()).isFalse();
+        assertThat(rp.run(2).fontEastAsia()).isEqualTo("宋体");
+      }
+    }
+  }
+
+  @Test
+  void replaceRangeSingleElementListStillSeparatesPrefixAndSuffix() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("甲目标乙").fontSize(12);
+      List<Run> pieces = p.replaceRange(1, 3, List.of("X"));
+      assertThat(pieces).hasSize(1);
+      assertThat(p.runs()).hasSize(3);
+      pieces.get(0).bold();
+      assertThat(p.run(0).isBold()).isFalse();
+      assertThat(p.run(1).isBold()).isTrue();
+      assertThat(p.run(2).isBold()).isFalse();
+      assertThat(reopenText(doc)).isEqualTo("甲X乙");
+    }
+  }
+
+  @Test
+  void replaceRangePreservesSpacesEmptyRunsAndCrossRunSuffixStyle() {
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("  ");
+      p.addRun("");
+      p.addRun("甲").fontSize(10);
+      p.addRun().italic(); // 连续空 run 不计偏移
+      p.addRun("乙").fontSize(16);
+      p.addRun("  ").italic();
+
+      int start = p.text().indexOf("甲乙");
+      assertThat(start).isEqualTo(2);
+      Run replaced = p.replaceRange(start, start + 2, " 丙 ");
+      assertThat(replaced.text()).isEqualTo(" 丙 ");
+      assertThat(p.text()).isEqualTo("   丙   ");
+      assertThat(replaced.fontSize()).isEqualTo(10); // 跨 run 新文字继承起点样式
+
+      // 后缀属性来自末个源 run
+      Paragraph p2 = doc.addParagraph();
+      p2.addRun("aa");
+      p2.addRun("bb").italic().color("0000FF");
+      p2.addRun("cc").underline();
+      p2.replaceRange(1, 5, "X"); // 跨 run：前缀 a（run0 样式），新 X（run0 样式），后缀 c（run2 underline 样式）
+      assertThat(p2.text()).isEqualTo("aXc");
+      List<Run> p2Runs = p2.runs();
+      assertThat(p2Runs.get(0).text()).isEqualTo("a");
+      assertThat(p2Runs.get(1).text()).isEqualTo("X");
+      assertThat(p2Runs.get(1).isItalic()).isFalse();
+      assertThat(p2Runs.get(2).text()).isEqualTo("c");
+      assertThat(p2Runs.get(2).isUnderline()).isTrue();
+
+      assertThat(reopenText(doc)).isEqualTo("   丙   ");
+      // 验证 xml:space 在落盘 XML 中保留
+      try (Document reopened = Docx.open(new ByteArrayInputStream(toBytes(doc)))) {
+        assertThat(reopened.paragraph(0).text()).isEqualTo("   丙   ");
+        boolean foundPreserve = false;
+        for (var ctr : reopened.paragraph(0).raw().getCTP().getRList()) {
+          for (int i = 0; i < ctr.sizeOfTArray(); i++) {
+            var t = ctr.getTArray(i);
+            if (t.getStringValue() != null && t.getStringValue().contains("丙")) {
+              foundPreserve =
+                  t.getSpace()
+                      == org.apache.xmlbeans.impl.xb.xmlschema.SpaceAttribute.Space.PRESERVE;
+            }
+          }
+        }
+        assertThat(foundPreserve).isTrue();
+      }
+    }
+  }
+
+  @Test
+  void validateAndReplaceRejectUnsupportedStructuresWithoutWrite() {
+    // 超链接
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("前");
+      p.addHyperlink("链", "https://example.com");
+      assertUnsupportedRangeBothWays(p, 0, 1);
+    }
+    // 图片
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("前");
+      p.addImage(onePixelPng(), io.github.nondirectional.docx.core.api.image.ImageType.PNG, 1, 1);
+      assertUnsupportedRangeBothWays(p, 0, 1);
+    }
+    // 域
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addSimpleField("PAGE");
+      p.addRun("尾");
+      assertUnsupportedRangeBothWays(p, 0, 1);
+    }
+    // 既有 ins/del 修订标记
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      p.addRun("前");
+      p.addRun("旧").replaceTracked("甲", "新");
+      p.addRun("后");
+      String before = p.raw().getCTP().xmlText();
+      assertUnsupportedRangeBothWays(p, 0, 1);
+      assertThat(p.raw().getCTP().xmlText()).isEqualTo(before);
+    }
+    // rPrChange：目标含则拒绝；非目标带 rPrChange 而区间不越过它则允许且其 rPrChange 不变
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      Run r0 = p.addRun("前");
+      RunStyle beforeStyle = r0.style();
+      r0.bold();
+      r0.commitStyleAsTracked("甲", beforeStyle);
+      p.addRun("目标");
+      assertUnsupportedRangeBothWays(p, 0, 1);
+      assertThat(doc.trackedChanges().list()).hasSize(1);
+    }
+
+    try (Document doc = Docx.create()) {
+      Paragraph p = doc.addParagraph();
+      Run r0 = p.addRun("前");
+      RunStyle beforeStyle = r0.style();
+      r0.bold();
+      r0.commitStyleAsTracked("甲", beforeStyle);
+      p.addRun("目标");
+      // 只替换不带的 rPrChange 的后段 run 文本：支持且保留 r0 的 rPrChange
+      p.replaceRange(1, 3, "新字");
+      assertThat(p.text()).isEqualTo("前新字");
+      assertThat(p.run(0).raw().getCTR().getRPr().isSetRPrChange()).isTrue();
+      assertThat(doc.trackedChanges().list()).hasSize(1);
+    }
+  }
+
+  private static void assertUnsupportedRangeBothWays(Paragraph p, int start, int end) {
+    String beforeXml = p.raw().getCTP().xmlText();
+    assertThatThrownBy(() -> p.validateTextRange(start, end))
+        .isInstanceOf(UnsupportedFeatureException.class);
+    assertThatThrownBy(() -> p.replaceRange(start, end, "新"))
+        .isInstanceOf(UnsupportedFeatureException.class);
+    assertThat(p.raw().getCTP().xmlText()).isEqualTo(beforeXml);
+  }
+
+  private static void setEastAsia(Run run, String font) {
+    var ctr = run.raw().getCTR();
+    var rpr = ctr.getRPr() == null ? ctr.addNewRPr() : ctr.getRPr();
+    var fonts = rpr.sizeOfRFontsArray() > 0 ? rpr.getRFontsArray(0) : rpr.addNewRFonts();
+    fonts.setEastAsia(font);
+  }
+
+  private static byte[] toBytes(Document doc) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    doc.save(out);
+    return out.toByteArray();
+  }
+
+  private static String reopenText(Document doc) {
+    try (Document reopened = Docx.open(new ByteArrayInputStream(toBytes(doc)))) {
+      return reopened.paragraph(0).text();
+    }
+  }
+
+  private static byte[] onePixelPng() {
+    try {
+      var img = new java.awt.image.BufferedImage(1, 1, java.awt.image.BufferedImage.TYPE_INT_RGB);
+      var out = new ByteArrayOutputStream();
+      javax.imageio.ImageIO.write(img, "png", out);
+      return out.toByteArray();
+    } catch (java.io.IOException e) {
+      throw new IllegalStateException(e);
+    }
   }
 }

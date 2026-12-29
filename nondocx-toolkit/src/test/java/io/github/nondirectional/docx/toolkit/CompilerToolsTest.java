@@ -377,6 +377,63 @@ class CompilerToolsTest {
     tk.session.closeDocx(docId);
   }
 
+  @Test
+  void editDocumentUnsupportedParagraphFailsInDryRunAndExecuteWithoutWrite(@TempDir Path temp)
+      throws Exception {
+    DocxToolkit tk = new DocxToolkit();
+    String docId = ToolTestSupport.extractDocId(tk.session.openDocx(seed(temp)));
+    Document doc = tk.session.getDocument(docId);
+    var p0 = doc.paragraph(0);
+    while (p0.inlineElements().size() > 0) {
+      p0.removeInlineElement(0);
+    }
+    p0.addRun("前");
+    p0.addHyperlink("链接", "https://example.com/link");
+
+    java.util.Map<String, Object> insert =
+        new java.util.LinkedHashMap<>(
+            java.util.Map.of("op", "insert", "position", "end", "block", "不应写入的新增段"));
+    java.util.Map<String, Object> replace =
+        new java.util.LinkedHashMap<>(
+            java.util.Map.of(
+                "op", "tracked.replace",
+                "anchor", "p0",
+                "find", "前",
+                "text", "改",
+                "author", "审查员"));
+    List<java.util.Map<String, Object>> batch = List.of(insert, replace);
+
+    String beforeXml = doc.raw().getDocument().getBody().xmlText();
+    int beforeRels = doc.raw().getPackagePart().getRelationships().size();
+
+    for (boolean dryRun : new boolean[] {true, false}) {
+      String raw = tk.compiler.editDocument(docId, batch, dryRun, null, null);
+      assertThat(ToolTestSupport.isFailure(raw)).as("dryRun=%s 应返回失败", dryRun).isTrue();
+      ToolResultParser.Snapshot parsed = ToolTestSupport.parse(raw);
+      assertThat(parsed.message()).contains("op[1]").contains("p0").contains("未被修改");
+      assertThat(doc.paragraphs()).hasSize(1);
+      assertThat(p0.text()).isEqualTo("前链接");
+      assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(beforeXml);
+      assertThat(doc.raw().getPackagePart().getRelationships().size()).isEqualTo(beforeRels);
+      assertThat(doc.trackedChanges().list()).isEmpty();
+    }
+
+    // 合法 dry_run 零写入且返回计划
+    // p0 含超链接不支持范围替换——改用另建普通段落验证合法预演
+    doc.addParagraph("普通文本");
+    java.util.Map<String, Object> okOp =
+        new java.util.LinkedHashMap<>(
+            java.util.Map.of("op", "replace_text", "anchor", "p1", "find", "普通", "text", "一般"));
+    String beforeOk = doc.raw().getDocument().getBody().xmlText();
+    String okDry = tk.compiler.editDocument(docId, List.of(okOp), true, null, null);
+    assertThat(ToolTestSupport.parse(okDry).success()).isTrue();
+    assertThat(MAPPER.readTree(ToolTestSupport.parse(okDry).dataText()).get("dryRun").asBoolean())
+        .isTrue();
+    assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(beforeOk);
+
+    tk.session.closeDocx(docId);
+  }
+
   private static String seed(Path temp) throws Exception {
     java.nio.file.Path file = temp.resolve("seed.docx");
     try (Document doc = Docx.create()) {

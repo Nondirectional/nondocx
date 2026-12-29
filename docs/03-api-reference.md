@@ -73,6 +73,27 @@ Document fresh = Docx.create();
 | `removeInlineElement(int i)` ✏️ | 删第 i 个内联元素 |
 | `text()` 👁 | 全段纯文本 |
 
+### 普通文本范围验证与替换（段内保真）
+
+区间均为当前 `text()` 的 **Java UTF-16 半开区间 `[start, end)`**，要求 `0 ≤ start < end ≤ text().length()` 且起止点不拆开 Unicode 代理对（允许首尾空白，不支持零长度插入或纯删除）。非法范围/参数抛 `DocxOperationException`；不支持的段落或目标结构抛 `UnsupportedFeatureException`。
+
+| 方法 | 说明 |
+|---|---|
+| `validateTextRange(start, end)` 👁 | **只读**预检坐标与段落结构可映射性：不写入、不缓存映射、不分配修订 ID。实际替换前 `replaceRange` 会重新校验当前范围 |
+| `replaceRange(start, end, text)` ✏️🔄 | **纯文字**替换（不解析 Markdown 标记）。命中完全落在一个普通 run 内时原位改文字并返回**这个 run**（文本含未命中前后缀）；跨 run 时返回承载新文字的 run。新文字与前缀继承命中起点完整 `w:rPr`（含 eastAsia 槽），后缀保留末个源 run 完整 `rPr` |
+| `replaceRange(start, end, texts)` ✏️🔄 | 多片段替换：`texts` 每个片段独占一个返回 run（返回顺序即阅读顺序），**即使只有一个片段也隔开前后缀 run**，防止单独加粗片段影响邻文；每片独立深拷贝命中起点 `rPr`。拒绝 `null`、空列表、空串及含 null/空串元素的列表 |
+
+- **范围外引用保持**：被拆分或移除的目标 run 需改用返回 run；范围外独立 run 的底层 `XWPFRun` 包装实例不变（基于对象身份的 `RunRef` 仍可解析、读写）。首尾空白自动写 `xml:space="preserve"`。
+- **明确拒绝的结构（写入前抛异常、零改动）**：段落含超链接（`w:hyperlink`）、图片（drawing/pict）、域（fldChar/instrText/fldSimple）、SDT 或既有 `w:ins`/`w:del` 修订标记（按段保守拒绝，即使目标在链接旁）；段落内普通 `<w:r>` 含 `w:t`/`w:rPr` 以外子节点（如 `w:tab`）按段保守拒绝；目标区间跨越批注锚点边界或命中带 `w:rPrChange` 的 run。
+- **整段批注兼容**：段落带整段批注锚点（`commentRangeStart`/`commentRangeEnd` 及零宽 `commentReference` 引用 run）时可正常替换——引用 run 作为零宽结构原样保留，新内容插在原被消费 run 位置，不会落到 `commentRangeEnd` 之外。
+
+```java
+// 原文为「金额为一百元。」，仅把「一百」替换为「两百」并加粗「两」，不影响前后缀
+int start = p.text().indexOf("一百");
+List<Run> pieces = p.replaceRange(start, start + "一百".length(), List.of("两", "百"));
+pieces.get(0).bold();
+```
+
 ### 段落级样式
 
 | 方法 | 说明 |
@@ -89,7 +110,7 @@ Document fresh = Docx.create();
 |---|---|
 | `addInsertion(author, text)` ✏️🔄 | [05/04](./05-tracked-changes/04-authoring.md) |
 | `addInsertion(author, texts)` ✏️🔄 | 多 run 变体：一条 `<w:ins>` 内每段文本一个 run（读侧仍一条 INS），返回全部 run 可逐个设样式 |
-| `addDeletion(author, targetRun)` ✏️🔄 | 同上 |
+| `addDeletion(author, targetRun)` ✏️🔄 | 在**原 run 位置**包裹 `<w:del>`（`r(前)→del→r(后)`），`<w:t>` 原地转 `<w:delText>` 保留多节点/tab 顺序与 `xml:space` |
 | `moveRunsFrom(author, sourceParagraph, runs)` ✏️ | 同上 |
 | `deleteTrackedRange(author, start, end)` / `replaceTrackedRange(author, start, end, text)` / `replaceTrackedRange(author, start, end, texts)` ✏️🔄 | 范围删除 / 范围替换（ins 紧随最后一个 del，样式取范围内首个 run）；多段文本变体每个 run 继承源 rPr |
 
@@ -130,7 +151,7 @@ Document fresh = Docx.create();
 
 | 方法 | 教程位置 |
 |---|---|
-| `replaceTracked(author, newText)` ✏️🔄 | [05/04](./05-tracked-changes/04-authoring.md) |
+| `replaceTracked(author, newText)` ✏️🔄 | [05/04](./05-tracked-changes/04-authoring.md)：原位置生成 `del(旧)` 紧跟 `ins(新)`，新 run 深拷贝源 run **完整 `rPr`**（含 eastAsia 等槽位） |
 | `commitStyleAsTracked(author, previousStyle)` ✏️🔄 | 同上（rPrChange 创作） |
 
 ---
