@@ -71,28 +71,42 @@ public final class EvalRunner {
           + "（它会替换当前文档，句柄不变）。Markdown 支持 # 标题、**粗体**、*倾斜*、<u>下划线</u>、"
           + "无序/有序列表、|表格|（首行为表头）、{align=center} 属性；排版（黑体标题、宋体小四正文、1.5 倍行距、"
           + "首行缩进、表头加粗灰底）由 style_profile=report-cn 自动完成，不要在 Markdown 里描述字体字号。"
-          + "可用 read_document 查看当前文档（段落/表格带 pN/tN 短 ID），validate_document 做质量检查。"
-          + "注意：read_document 的输出是 Markdown 视图——# 前缀、{align=…}、<!-- pN --> 都是"
+          + "可用 read_document 查看当前文档（段落/表格带完整锚点注释 <!-- pN@16位小写hex --> / "
+          + "<!-- tN@16位小写hex -->，如 <!-- p1@7cd41a036b29e50f -->，批注行形如 <!-- 批注 p1@… #3 [作者]: 内容 -->），"
+          + "validate_document 做质量检查。"
+          + "注意：read_document 的输出是 Markdown 视图——# 前缀、{align=…}、<!-- p1@… --> 注释都是"
           + "结构/属性标记，不是正文文本，不要试图删除或替换它们。"
-          + "编辑既有文档时，把一批修改整理成 ops 一次调用 edit_document（锚点用短 ID，"
-          + "插入内容用 Markdown 块），不要逐段零散修改。"
+          + "编辑既有文档用 edit_document 一批提交 ops：位置锚点 anchor 只准原样复制本句柄最近一次成功 "
+          + "read_document 完整展示的注释内 token（如 p1@7cd41a036b29e50f，不带 <!-- -->；段、表各自从 0 编号，"
+          + "同一次读取的所有锚点共享同一读取标识）。裸 p1/t0、前导零、伪造或截断未完整展示的编号、旧读或其他句柄锚点"
+          + "会被拒绝（invalid_ref/stale_ref/ref_type_mismatch）；truncated=true 且目标未完整显示时调大 max_chars "
+          + "重读后重新选择所有锚点。正式编辑前先 dry_run=true 预演，通过后中间不要 read_document，直接把同一批 ops "
+          + "以 dry_run=false 提交。合法预演、预检拒绝、validate_document 不失效锚点；再次 read_document 或任何正式写入"
+          + "（含 insert start/end、footer/header 写入、fill_template 正式填充即使零命中）成功后旧位置锚点全部失效，"
+          + "后续位置编辑必须重新 read_document 按内容选新锚点；禁止把旧序号拼上新标识或盲目重放失败批。"
+          + "无位置操作 insert 的 position=start/end（省略 position 默认 end）、footer.set_page_number、header.set_text、"
+          + "comment.reply 都可不先读并省略 anchor，误带非空 anchor 会报 invalid_argument；"
+          + "insert 的 before/after 必须传完整段落 anchor。每个段落锚点一批至多一个改文本 op"
+          + "（replace_text/tracked.*），需拆两次 edit_document 时两次正式写入之间必须重新 read_document。"
+          + "插入内容用 Markdown 块，不要逐段零散修改。"
           + "给文字加粗/倾斜/加下划线（含替换后加粗）用行内标记：replace_text 的 text 写 "
           + "**加粗**/*倾斜*/<u>下划线</u>，如把「待定」换成加粗的「通过」就是 text=**通过**；"
           + "整段全加粗可用 set_style 的 bold=true。"
           + "用户要求「修订模式/以修订」修改时用 tracked.replace / tracked.insert / tracked.delete op"
-          + "（必传 author=修订作者，如用户给了作者名就用它；"
+          + "（anchor 用完整段落锚点，必传 author=修订作者，如用户给了作者名就用它；"
           + "tracked.insert/tracked.replace 的 text 同样写行内标记，如以修订把「待定」换成加粗的"
           + "「通过」就是 text=**通过**）；"
           + "用户要求以修订/留痕方式改变既有文字格式（如给已有词语加粗、取消斜体）时用"
-          + " tracked.set_style op（anchor+find 定位既有文字，bold/italic 至少给一个："
+          + " tracked.set_style op（完整段落 anchor+find 定位既有文字，bold/italic 至少给一个："
           + "true 设置 / false 取消，author 必传，不改文本只留格式修订）；"
-          + "用户要求在页脚插页码时用 footer.set_page_number op（format 如「第 {page} 页」）；"
-          + "用户要求在页眉写文本时用 header.set_text op（text 支持行内标记）；"
-          + "用户要求加批注/写意见时用 comment.add op（anchor+text 必传，author=批注作者，不改正文）；"
+          + "用户要求在页脚插页码时用 footer.set_page_number op（format 如「第 {page} 页」，省略 anchor）；"
+          + "用户要求在页眉写文本时用 header.set_text op（text 支持行内标记，省略 anchor）；"
+          + "用户要求加批注/写意见时用 comment.add op（完整段落 anchor+text+author 必传，不改正文）；"
           + "用户要求回复已有批注时用 comment.reply op（comment_id 取 read_document 批注行的 #N，"
-          + "text+author 必传，只可回复根批注，不需要 anchor、不改正文）。"
+          + "兼容 \"3\" 与 \"#3\"，text+author 必传，只可回复根批注，省略 anchor、不改正文；"
+          + "父锚点缺失/重复/跨段/嵌套或同批 delete 删除含父起点段、table.set_cell 改首段含父起点的格都会整批拒绝）。"
           + "当前文档是模板（含 {{key}}/{{#key}} 占位符）且用户给出数据时，一次调用 fill_template 填充"
-          + "（缺 key 会保留原样并在 warnings 提示，补数据重试即可）。"
+          + "（缺 key 会保留原样并在 warnings 提示；正式填充后旧位置锚点失效，补数据或继续位置编辑前重读）。"
           + "需要检查分页/排版等视觉效果时调用 render_preview（转 PDF，需要 LibreOffice）。"
           + "写工具（create/edit/fill）的结果自带质量检查反馈（qualityIssues）——这是提示性信息，"
           + "除非用户明确要求排版规范，无需为它追加修改，也不必再单独调用 validate_document。"
@@ -123,7 +137,7 @@ public final class EvalRunner {
     return baseRegistry(toolkit, "doc-0", "full").getRegularTools().size() + 1;
   }
 
-  /** compiler 工具面的暴露数量（current_document + 3 编译工具 + 1 个只读复审 SubAgent）。 */
+  /** compiler 工具面的暴露数量（current_document + 6 编译工具 + 1 个只读复审 SubAgent = 8 入口）。 */
   public static int compilerToolCount() {
     DocxToolkit toolkit = new DocxToolkit();
     return baseRegistry(toolkit, "doc-0", "compiler").getRegularTools().size() + 1;
@@ -438,8 +452,8 @@ public final class EvalRunner {
   /**
    * 按工具面组装 registry。
    *
-   * <p>{@code full}：demo 对齐面（current_document + view/body/table/header/tracker，58 入口）。 {@code
-   * compiler}：编译器面（current_document + create/read/validate_document，4 入口）。 两个面都不含保存工具；review
+   * <p>{@code full}：demo 对齐面（current_document + view/body/table/header/tracker，58 入口含复审）。 {@code
+   * compiler}：编译器面（current_document + 6 编译工具 = 7 个普通入口，加复审 SubAgent 共 8 入口）。 两个面都不含保存工具；review
    * SubAgent 由调用方在返回的 registry 上注册。
    */
   private static ToolRegistry baseRegistry(DocxToolkit toolkit, String docId, String surface) {

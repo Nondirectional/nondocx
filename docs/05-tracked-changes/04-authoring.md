@@ -266,12 +266,55 @@ try (Document doc = Docx.open(Path.of("draft.docx"))) {
 | **cellMerge 创作** | ❌（CT 类型缺失） |
 | **pPrChange/sectPrChange/tblPrChange/trPrChange 创作** | ❌（CT 类型全缺） |
 | **全局修订录制**（自动追踪所有既有写操作） | ❌（创作是显式 tracked 路线，不做隐式录制） |
+| 文档级比较生成修订（`Docx.compare`） | ✅（仅正文纯文本段落，连续新增按新版顺序，拒绝新增文字修订后保留空段） |
 
 > 「全局修订录制」是有意的范围排除 —— nondocx 的创作 API 是**显式**的：你想追踪哪处改动，就调对应的 `addInsertion`/`replaceTracked`/…。普通编辑 API（`run.text("x").bold()`）**不会**自动留痕。这避免了「同一份文档里有些改动被追踪、有些没被追踪」的混淆。
 
 ---
 
-## 8. 与 accept/reject 的闭环
+## 8. 文档比较：`Docx.compare` 生成修订
+
+除逐段/逐 run 显式创作外，也可用静态工厂比较两份已有 docx，一次性把差异写成标准修订：
+
+- `Docx.compare(Path oldPath, Path newPath)` —— 默认作者 `Docx.DEFAULT_COMPARE_AUTHOR`
+- `Docx.compare(Path oldPath, Path newPath, String author)` —— 指定修订作者（非空白）
+
+返回一份**新的**带修订 `Document`（内部以旧文档克隆为基线，**不修改两个输入文件**；调用方负责 `save` 与 `close`），与 §1 的内容类型创作方法互补。
+
+**比较与保真范围**：
+
+1. 只做正文纯文本段落的 LCS 对齐与段内 diff（段内新增 `<w:ins>`、删除 `<w:del>`）。只读取新版正文纯文本段落；旧表格保留在原相对位置、未修改段落与原有空段不动。
+2. 对可归约为单一样式的段落保留六种 run 级样式（粗体 / 斜体 / 下划线 / 字体 / 字号 / 颜色）；含超链接、图片、field 或多样式混排等复杂段落跳过（保留旧段落原样），不承诺保留原 run 分段边界，也不比较纯样式变化。
+3. **连续新增段落按新版顺序**：段首、段落中间、表格之后、文末等同一差异区间新增的多个受支持段落，按新版从左到右顺序插在原后继段落之前（或文末 `addParagraph`）并依次写入 `<w:ins>`，不会出现连续插入倒序。
+4. 新增段含**受支持的空段**时，空段占一个插入位置（写为空 `<w:p>`，不产生文字 `w:ins`）；被跳过的复杂新增段不占插入位置、也不推进后继插入下标。
+5. **拒绝语义（保留空段）**：现有比较修订只包装文字、**不做段落标记修订**，也不会批量清理空段。因此 `rejectAll()` 只移除 `<w:ins>` 内新增文字、保留外层 `<w:p>`：
+
+| 旧正文 | 新版段落 | 接受并保存重开后段落文本 | 拒绝并保存重开后段落文本 |
+|---|---|---|---|
+| `前,后` | `前,甲,乙,后` | `前,甲,乙,后` | `前`, `""`, `""`, `后`（即 `["前","","","后"]`） |
+| `前,表,后`（表为旧表格） | `前,甲,乙,后` | 段顺序 `前,甲,乙,后`，表仍在 `前` 与 `甲` 之间 | 表位置不变，新增处留下空段 |
+
+接受与拒绝后，本次比较产生的文字修订均已落定为最终状态（无本次待处理 `w:ins`/`w:del`）。若需要连新增空段本身也不留下，应在比较前由调用方处理结构，或自行通过 `raw()` 管理（本库不模拟段落标记修订）。
+
+```java
+Path compared;
+try (Document result = Docx.compare(oldPath, newPath, "审阅者")) {
+    result.save(compared = tempDir.resolve("compared.docx"));
+}
+// 接受与拒绝分别在独立副本上做，保存后重开读最终文本
+Path accepted = tempDir.resolve("accepted.docx");
+try (Document doc = Docx.open(compared)) {
+    doc.trackedChanges().acceptAll();
+    doc.save(accepted);
+}
+try (Document check = Docx.open(accepted)) {
+    // check.paragraphs() 按「前、甲、乙、后」排列
+}
+```
+
+---
+
+## 9. 与 accept/reject 的闭环
 
 创作的修订与 Word 产生的修订**结构完全一致**，因此：
 
@@ -291,11 +334,11 @@ try (Document reopened = Docx.open(file)) {
 
 ---
 
-## 9. 一句话总结
+## 10. 一句话总结
 
-> 创作入口在内容类型（`Paragraph`/`Run`/`Cell`）而非门面；四类创作各对应一组方法；
+> 单点创作入口在内容类型（`Paragraph`/`Run`/`Cell`）而非门面（文档级整份比较入口为 `Docx.compare`）；四类创作各对应一组方法；
 > author 必传，date/w:id 自动分配；与开关正交；不支持的能力诚实排除（cellMerge/pPrChange 等走 raw）。
-> 创作的修订与 Word 产生的无差别，闭环到 accept/reject。
+> 创作的修订与 Word 产生的无差别，闭环到 accept/reject（比较新增拒绝后保留空段）。
 
 ---
 

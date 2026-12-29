@@ -92,6 +92,11 @@ core/toolkit 的单测很扎实，但没有「给模型一个任务，检查最�
 
 ## 3. 目标架构
 
+> **阅读提示（2026-12-29 更新）**：§3–§5 保留 2026-10-29 原始提案示意（含未落地的 `insert_after`、`t1.r0.c1`、
+> 裸 `p1`/`p2` 短 ID 写法等历史草案符号），**不要当作当前工具契约**。当前 `read_document`/`edit_document`
+> 实际契约见 [07-toolkit.md](./07-toolkit.md)「完整锚点与调用顺序」及本文 [§6.19](#619-第二期读取快照完整锚点比较顺序与批注回复结构2026-12-29)：
+> 工具入口位置锚点已改为带读取标识的 `pN@16位小写hex`/`tN@16位小写hex`，裸短 ID 在工具入口会被拒绝。
+
 ```text
 用户自然语言
       ↓
@@ -119,7 +124,7 @@ Agent（5~6 个工具）
 | nondocx-examples | 进行中 | non |
 ```
 
-编辑现有文档时，读出来带短 ID：
+编辑现有文档时，读出来带短 ID（**提案示意格式，现行工具已改为 `p1@7cd41a036b29e50f` 完整锚点，见 docs/07 与 §6.19**）：
 
 ```markdown
 # 项目周报 · 第 12 周
@@ -1106,6 +1111,28 @@ TODO #005 收敛成一句话：**core 早已有 `Comments.reply`，compiler 面�
 comment_id=0` → review 达成），27 条既有任务零退化；模型把读侧 `#0` 原样用作
 `comment_id`，寻址链一次命中。token 列仍为 0（chain provider 未返回 usage，见 §6.7 同款
 已知限制）。
+
+### 6.19 第二期：读取快照完整锚点、比较顺序与批注回复结构（2026-12-29）
+
+> 本节记录第二期确定并落地的**现行契约**，取代前文 §3 提案草案及 §6.4/§6.7/§6.9/§6.16/§6.18 中
+> 关于「短 ID 位置锚点跨调用复用」「`<!-- 批注 pN #id -->` 格式」「`comment.reply` preflight 只查 id 与根批注」
+> 「回复锚点紧贴父 start」的旧表述。§6 带日期评测 trace 与历史百分比保留原文，不回填篡改。
+
+1. **A：位置锚点绑定单次读取快照（替换「短 ID 跨轮复用」）**
+   - `read_document` 每次成功读取生成新 `viewId`（8 字节随机小写 hex，同一次读取内所有可见段/表共享），输出 `<!-- pN@viewId -->`、`<!-- tN@viewId -->`，批注行为 `<!-- 批注 pN@viewId #id [作者]: … -->`（回复行仍带 `回复#父id`；注释 round-trip 仍被 `MarkdownParser` 剥离）。
+   - `CompilerTools.editDocument`（含工具注册与 Java 直调）只接受**本句柄当前快照完整展示过**的完整 `pN@…`/`tN@…`，并在预检核对读取时序号处的 `raw()` 对象身份 `==`；同批先插段再改批前选定对象仍命中原活对象，但跨调用插入/删除/换文档导致原位置换对象时整批 `stale_ref` 拒绝。
+   - **纠正早期「短 ID 无合法但错误索引空间」的说法**：位置编号本身跨写入会漂；旧裸 `pN` 在插入/删除后会指向另一段（§6 时代出现过的隐患）或覆盖旧位置。新契约不靠「序号永不漂」，而靠 `viewId` 隔离读取批次 + 对象身份核对 + 写入后清除快照来拒绝错位写入。
+   - 工具层错误码细分：`invalid_ref`（裸值/格式错/当前 viewId 未展示编号）、`ref_type_mismatch`（段表类型错）、`stale_ref`（无快照/旧读/跨句柄/身份或代次变化）、`invalid_argument`（缺必填锚点、参数或业务预检、无位置 op 误带非空 `anchor`、回复结构或同批冲突）。`document_closed`/`generation_mismatch` 优先级仍在锚点之前。
+   - 无位置操作（`insert` 的 `start/end`（默认 `end`）、`footer.set_page_number`、`header.set_text`、`comment.reply`）可免读单独执行且省略 `anchor`，但正式写入成功仍清除位置快照；`fill_template` 正式成功（含零命中）同样清除。`dry_run=true`、预检拒绝、`validate_document`、保存、预览不清除。快照存在会话共享的 `ReferenceContext`（按 `docId` 隔离，与 `ElementResolver`/`RunRef` 分离，`invalidate(docId)` 一并释放）。
+   - 同锚点改文本独占规则不变（每段每批至多一个改文本 op），但拆批提示明确要求**两次正式写入之间重新 `read_document`**。demo 与 eval 的 compiler system prompt 同步教「复制完整锚点 → `dry_run=true` → 同 ops `dry_run=false` → 重读再选」与失败停止规则；`slimWriteResult` 只保留 `message`，因此预检失败 `message` 必须自带 `op[i]`/原因、「文档未被修改」与重读恢复办法。工具数不变：compiler 7 regular + 1 review = 8，full 57 regular + 1 review = 58。
+   - 底层 Java 兼容保留：`MarkdownView.render(Document,int)` 与 `PatchEngine.apply(Document,List,StyleProfile,boolean)` 仍按 `pN`/`tN` 位置编号工作，调用方自行保证单次调用内新鲜。
+2. **B：`Docx.compare` 连续新增按新版顺序**
+   - 差异区间定位改为在每个区间改动 `result` 前确定原后继段（结果树的 `CTP` 引用身份 → 按 `XWPFParagraph`/`XWPFTable` 计的建模正文下标）或文末哨兵；从左向右插入递增下标，文末始终 `result.addParagraph()`，跳过复杂段不推进下标。
+   - 接受后为新版顺序（如 `前,甲,乙,后`）；拒绝文字 `w:ins` 修订保留空段（如 `前,后` 比较 `前,甲,乙,后` 后拒绝为 `["前","","","后"]`，不做段落标记修订、不批量删空段）。详见 `docs/05-tracked-changes/04-authoring.md` §8。
+3. **C：批注回复写为同段兄弟锚点 + 提前校验与同批冲突预检**
+   - core 新增 `Comments.validateReplyTarget(String parentId)`（纯只读），与 `Comments.reply` 共用 `CommentNodes` 父锚点定位器；结构合格要求 `comments.xml` 唯一条目、正文起点/终点/引用各唯一、同为 `w:p` 直接子节点、引用在纯净独立 `w:r` 中、顺序 `start < end < refRun`（支持正文与单元格段落）。
+   - 回复写入修正第一期 `toEndToken()` 未越过元素 END 导致子标记嵌进父标记/父 run 的缺陷：子 start 紧跟父 start；子 end 与独立 `w:r`（含 `w:commentReference`）依次紧跟父引用 run。Java 允许多级回复（`A,C,B,D` 起点序，直接父关系看 `paraIdParent`），拒绝路径不补父 `paraId`、零副作用；历史坏文档 `list/get` 容错读。
+   - compiler `comment.reply` 仍只回根批注（`comment_id` 兼容 `"3"`/`"#3"`），预检增调 `validateReplyTarget` 并在整批规划后、返回 `dryRun` 前做与顺序无关的冲突检查：同批 `delete` 覆盖父起点段、或 `table.set_cell` 改含父起点首段的格，两种顺序均 `invalid_argument` 整批拒绝；同根多回复、父锚点保留的普通范围替换允许同批。
 
 ---
 

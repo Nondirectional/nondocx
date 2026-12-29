@@ -42,7 +42,8 @@ import org.apache.poi.xwpf.usermodel.XWPFDocument;
  * <p><b>不参与 {@code Document.equals}。</b> 与 tracked changes / TOC 类似,批注列表不纳入 {@code Document}
  * 的内容相等性。
  *
- * <p><b>只读。</b> 创作批注、回复、resolve 状态均不属于当前 read 子任务。
+ * <p><b>职责边界。</b> 本门面提供批注读取（{@link #list()}/{@link #get(String)}）、回复（{@link #reply}）与回复前只读结构校验
+ * （{@link #validateReplyTarget(String)}）；根批注创作在 {@code Paragraph.addComment}，resolve 状态不在当前范围。
  */
 public final class Comments {
 
@@ -143,7 +144,9 @@ public final class Comments {
    * @return 新建的回复批注
    * @throws IllegalArgumentException 如果 {@code parentId} 为 {@code null},{@code author} 为 {@code
    *     null} 或空白, 或 {@code text} 为 {@code null}
-   * @throws NoSuchElementException 如果没有 id 等于 {@code parentId} 的批注
+   * @throws NoSuchElementException 如果没有 id 等于 {@code parentId} 的批注条目
+   * @throws UnsupportedFeatureException 如果父批注存在，但正文锚点缺失、重复、跨段、嵌套、混入文字或顺序颠倒等结构问题不支持回复；
+   *     拒绝发生在任何写入之前（不补父 paraId、不建部件、不改正文）
    */
   public Comment reply(String parentId, String author, String text) {
     Objects.requireNonNull(parentId, "parentId");
@@ -159,6 +162,37 @@ public final class Comments {
     // 重新 collect 一次拿到注入了 parentId 的 Comment(活对象语义,与 list/get 同)
     String newId = created.getId() == null ? "" : created.getId().toString();
     return get(newId);
+  }
+
+  /**
+   * 只读校验指定批注是否可作为回复目标（供编译器预检与直接调用方在执行回复前预检使用）。
+   *
+   * <p>与 {@link #reply(String, String, String)} 写入前共用同一父锚点定位器，校验内容：
+   *
+   * <ul>
+   *   <li>{@code comments.xml} 中该 {@code w:id} 的批注条目恰好 1 条；
+   *   <li>正文树（含表格单元格内段落）中该 id 的 {@code commentRangeStart}、{@code commentRangeEnd}、{@code
+   *       commentReference} 各恰好 1 个；
+   *   <li>起点、终点均为同一 {@code w:p} 的直接子节点且为空标记（无嵌套元素或非空白文本）；
+   *   <li>引用是该 {@code w:p} 直接子级独立 {@code w:r} 的子元素，该 run 内仅允许可选单个 {@code
+   *       w:rPr}（在首位）加该单个引用，不含文字或其它标记；
+   *   <li>在该 {@code w:p} 下顺序为起点在前、终点在后、引用 run 最后。
+   * </ul>
+   *
+   * <p><b>纯只读。</b> 本方法不创建部件、不分配 ID、不补父批注 {@code w14:paraId}、不写作者或 RSID，也不改变正文 XML。历史结构不规范的文档仍可用
+   * {@link #list()} / {@link #get(String)} 容错读取，不在打开或读取时迁移 XML。
+   *
+   * <p>核心层允许回复作为回复的父批注（多级回复），不限制只能回复根批注。
+   *
+   * @param parentId 父批注的 OOXML {@code w:id}（不能为 {@code null}）
+   * @throws IllegalArgumentException 如果 {@code parentId} 为 {@code null}
+   * @throws NoSuchElementException 如果 {@code comments.xml} 中不存在 id 等于 {@code parentId} 的批注条目
+   * @throws UnsupportedFeatureException 如果批注存在但锚点结构不支持作为回复目标（如缺失、重复、跨段、嵌套、混入文字或顺序颠倒）， 消息含批注 ID
+   *     与结构原因
+   */
+  public void validateReplyTarget(String parentId) {
+    Objects.requireNonNull(parentId, "parentId");
+    CommentNodes.validateReplyTarget(delegate, parentId);
   }
 
   /**

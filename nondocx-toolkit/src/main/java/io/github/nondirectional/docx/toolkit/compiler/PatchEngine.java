@@ -11,19 +11,32 @@ import io.github.nondirectional.docx.toolkit.compiler.MarkdownDoc.Block;
 import io.github.nondirectional.docx.toolkit.compiler.MarkdownDoc.Heading;
 import io.github.nondirectional.docx.toolkit.compiler.MarkdownDoc.ListItem;
 import io.github.nondirectional.docx.toolkit.compiler.MarkdownDoc.Para;
+import io.github.nondirectional.docx.toolkit.ref.ReadSnapshot;
+import io.github.nondirectional.docx.toolkit.result.ToolResultCode;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 文档 patch 引擎：对<b>既有</b>文档应用一批原子编辑操作。
  *
- * <p>它是「文档 IR + 编译器」路线的编辑侧（`docs/11` §3.3）：模型用一次 {@code edit_document} 表达一批编辑（ops 数组），锚点是 {@code
- * read_document} 输出的 短 ID（{@code pN}/{@code tN}），插入内容用 Markdown 块表达（复用 {@link MarkdownParser} +
- * {@link DocumentCompiler}，不发明第二套内容语言）。
+ * <p>它是「文档 IR + 编译器」路线的编辑侧（`docs/11` §3.3）：模型用一次 {@code edit_document} 表达一批编辑（ops 数组）。 提供两种入口：
+ *
+ * <ul>
+ *   <li>{@link #apply(Document, List, StyleProfile, boolean)}：底层单次位置编号入口，使用 {@code pN}/{@code tN}
+ *       位置短 ID， 调用方自行保证单次调用内数据新鲜（工具层不直接调用它处理模型输入）。
+ *   <li>{@link #applyFromRead(Document, List, StyleProfile, boolean, ReadSnapshot, long)}：工具层严格入口，
+ *       只接受本句柄最近一次 {@code read_document} 完整展示的 {@code pN@viewId}/{@code tN@viewId} 锚点，按读取时的 POI
+ *       对象身份 （{@code ==}）与批前快照核对；旧读、跨句柄、位置漂移或对象被替换一律在写入前整批拒绝（{@code STALE_REF}
+ *       等结构化原因码），即使无快照也绝不回退位置模式。
+ * </ul>
+ *
+ * <p>插入内容用 Markdown 块表达（复用 {@link MarkdownParser} + {@link DocumentCompiler}，不发明第二套内容语言）。计划阶段只读入参
+ * List/Map，不原地修改；计划保存批前活对象，批内前序插段后继续按原对象执行。
  *
  * <p><b>原子性。</b> 先 preflight 全部 op：锚点存在、参数合法、{@code find}
  * 非空且在段落文本中（按从左到右非重叠匹配）、段落结构支持目标范围的安全映射与切片（core 只读预检）、 行列在界内、表格块只允许插到文档末尾、被本 patch 前序 op
@@ -72,15 +85,35 @@ import java.util.Set;
  */
 public final class PatchEngine {
 
-  /** preflight 失败：消息含第几个 op 与原因；抛出时保证零写入。 */
+  private static final Pattern FULL_ANCHOR_PATTERN =
+      Pattern.compile("[pt](0|[1-9][0-9]*)@[0-9a-f]{16}");
+
+  /** preflight 失败：消息含第几个 op 与原因，code 给出结构化错误码；抛出时保证零写入。 */
   public static final class PatchException extends IllegalArgumentException {
 
+    private final ToolResultCode code;
+
     PatchException(String message) {
-      super(message);
+      this(ToolResultCode.INVALID_ARGUMENT, message);
     }
 
     PatchException(String message, Throwable cause) {
+      this(ToolResultCode.INVALID_ARGUMENT, message, cause);
+    }
+
+    public PatchException(ToolResultCode code, String message) {
+      super(message);
+      this.code = code == null ? ToolResultCode.INVALID_ARGUMENT : code;
+    }
+
+    public PatchException(ToolResultCode code, String message, Throwable cause) {
       super(message, cause);
+      this.code = code == null ? ToolResultCode.INVALID_ARGUMENT : code;
+    }
+
+    /** 结构化错误码（由工具层映射到对外 envelope，不解析中文消息猜码）。 */
+    public ToolResultCode code() {
+      return code;
     }
   }
 
@@ -146,11 +179,42 @@ public final class PatchEngine {
    */
   public static PatchResult apply(
       Document doc, List<Object> ops, StyleProfile profile, boolean dryRun) {
+    return applyInternal(doc, ops, profile, dryRun, null);
+  }
+
+  /**
+   * 严格读取快照入口：只接受本句柄当前 {@link ReadSnapshot} 中完整签发的 {@code pN@viewId}/{@code tN@viewId} 锚点。
+   *
+   * <p>即使 {@code readSnapshot} 为 {@code null} 也按严格规则处理位置操作（返回 {@code STALE_REF}）， 不隐式切换为 {@code pN}
+   * 位置模式。 preflight 与正式执行共用同一批计划；任一可预见失败抛 {@link PatchException} 且零写入。
+   *
+   * @param doc 活文档
+   * @param ops op 的 Map 列表（只读，不被原地修改）
+   * @param profile set_style 用的样式 profile
+   * @param dryRun {@code true} 只返回计划，不写入
+   * @param readSnapshot 当前句柄最近一次成功 {@code read_document} 的快照；无则 {@code null}
+   * @param currentGeneration 当前会话 generation（用于核对快照归属）
+   * @return 执行或预演结果
+   * @throws PatchException preflight 失败（携带 {@link ToolResultCode}，零写入）
+   */
+  public static PatchResult applyFromRead(
+      Document doc,
+      List<Object> ops,
+      StyleProfile profile,
+      boolean dryRun,
+      ReadSnapshot readSnapshot,
+      long currentGeneration) {
+    return applyInternal(
+        doc, ops, profile, dryRun, new ReadContext(readSnapshot, currentGeneration));
+  }
+
+  private static PatchResult applyInternal(
+      Document doc, List<Object> ops, StyleProfile profile, boolean dryRun, ReadContext ctx) {
     if (ops == null || ops.isEmpty()) {
       throw new PatchException("ops 为空，至少传一条操作");
     }
     StyleProfile p = profile == null ? StyleProfile.builtin("plain") : profile;
-    Snapshot snapshot = new Snapshot(doc);
+    Snapshot snapshot = new Snapshot(doc, ctx);
     Set<String> deleted = new HashSet<>();
     Map<String, Integer> textClaims = new HashMap<>();
     List<PlannedOp> plannedOps = new ArrayList<>();
@@ -166,6 +230,8 @@ public final class PatchEngine {
       plannedOps.add(planned);
       plannedText.add("op[" + i + "] " + planned.describe());
     }
+    // 同批回复与删除/单元格改写的冲突检查：全部计划生成后、dryRun 返回与正式执行前统一跑一次（与 op 顺序无关）。
+    checkReplyConflicts(snapshot);
     if (dryRun) {
       return new PatchResult(true, plannedOps.size(), List.of(), List.of(), plannedText);
     }
@@ -175,6 +241,77 @@ public final class PatchEngine {
       planned.execute(doc, snapshot, changed, warnings, p);
     }
     return new PatchResult(false, plannedOps.size(), changed, warnings, List.of());
+  }
+
+  /**
+   * 同批回复与破坏性操作的冲突检查：在全部计划生成后、dryRun 返回前及正式 execute 前统一执行一次，保证与 op 先后顺序无关。
+   *
+   * <p>仅拦截两类交集：① {@code delete} 的段落包含回复父批注起点；② {@code table.set_cell} 的目标单元格<b>首段</b> 包含回复父批注起点。 父
+   * id 在目标段 {@code paragraph.comments()} 的 id 集合中即代表父起点落在该段（core
+   * 已预检同段唯一锚点）。同根多回复、普通范围替换、异段/异格/同格第二段回复均不拦截。
+   */
+  private static void checkReplyConflicts(Snapshot snapshot) {
+    if (snapshot.replies.isEmpty()
+        || (snapshot.deletes.isEmpty() && snapshot.cellEdits.isEmpty())) {
+      return;
+    }
+    List<Set<String>> deleteIds = new ArrayList<>(snapshot.deletes.size());
+    for (DeleteRef del : snapshot.deletes) {
+      deleteIds.add(commentIdsOf(del.paragraph));
+    }
+    List<Set<String>> cellFirstParaIds = new ArrayList<>(snapshot.cellEdits.size());
+    for (CellEditRef ce : snapshot.cellEdits) {
+      cellFirstParaIds.add(ce.firstPara == null ? null : commentIdsOf(ce.firstPara));
+    }
+
+    for (ReplyRef reply : snapshot.replies) {
+      for (int i = 0; i < snapshot.deletes.size(); i++) {
+        if (deleteIds.get(i).contains(reply.commentId)) {
+          DeleteRef del = snapshot.deletes.get(i);
+          throw new PatchException(
+              ToolResultCode.INVALID_ARGUMENT,
+              "op["
+                  + reply.opIndex
+                  + "] comment.reply #"
+                  + reply.commentId
+                  + " 与 op["
+                  + del.opIndex
+                  + "] delete 位置 "
+                  + del.anchor
+                  + " 冲突：要删除的段落包含父批注 #"
+                  + reply.commentId
+                  + " 的起点，同批删除会破坏回复锚点。请拆成两次 edit_document，并在两次正式写入之间重新 read_document 核对位置与批注");
+        }
+      }
+      for (int i = 0; i < snapshot.cellEdits.size(); i++) {
+        Set<String> ids = cellFirstParaIds.get(i);
+        if (ids != null && ids.contains(reply.commentId)) {
+          CellEditRef ce = snapshot.cellEdits.get(i);
+          throw new PatchException(
+              ToolResultCode.INVALID_ARGUMENT,
+              "op["
+                  + reply.opIndex
+                  + "] comment.reply #"
+                  + reply.commentId
+                  + " 与 op["
+                  + ce.opIndex
+                  + "] table.set_cell 位置 "
+                  + ce.positionDesc
+                  + " 冲突：目标单元格首段包含父批注 #"
+                  + reply.commentId
+                  + " 的起点，同批改写该单元格会破坏回复锚点。请拆成两次 edit_document，并在两次正式写入之间重新 read_document 核对位置与批注");
+        }
+      }
+    }
+  }
+
+  /** 只读提取段落当前批注 id 集合（不创建段落、不修改批注部件）。 */
+  private static Set<String> commentIdsOf(Paragraph paragraph) {
+    Set<String> ids = new HashSet<>();
+    for (io.github.nondirectional.docx.core.api.comment.Comment c : paragraph.comments()) {
+      ids.add(c.id());
+    }
+    return ids;
   }
 
   // ==================== preflight：解析 + 校验 ====================
@@ -188,42 +325,48 @@ public final class PatchEngine {
       StyleProfile p) {
     String kind = str(op, "op", index);
     String anchor = op.get("anchor") == null ? null : String.valueOf(op.get("anchor")).trim();
-    if (anchor != null && !anchor.isEmpty() && deleted.contains(anchor)) {
+    if (snapshot.ctx == null && anchor != null && !anchor.isEmpty() && deleted.contains(anchor)) {
       throw new PatchException("op[" + index + "] 锚点 " + anchor + " 已被本 patch 前序 op 删除，不能再用");
     }
     switch (kind) {
       case "insert":
-        return planInsert(index, op, anchor, snapshot, p);
+        return planInsert(index, op, anchor, snapshot, p, deleted);
       case "replace_text":
-        claimAnchor(index, anchor, "replace_text", textClaims);
+        preResolveParagraphOp(index, anchor, "replace_text", snapshot, deleted, textClaims);
         return planReplaceText(index, op, anchor, snapshot);
       case "delete":
+        preResolveParagraphOp(index, anchor, null, snapshot, deleted, textClaims);
         return planDelete(index, op, anchor, snapshot, deleted);
       case "set_style":
+        preResolveParagraphOp(index, anchor, null, snapshot, deleted, textClaims);
         return planSetStyle(index, op, anchor, snapshot);
       case "table.set_cell":
         return planTableSetCell(index, op, anchor, snapshot);
       case "table.add_row":
         return planTableAddRow(index, op, anchor, snapshot);
       case "tracked.insert":
-        claimAnchor(index, anchor, "tracked.insert", textClaims);
+        preResolveParagraphOp(index, anchor, "tracked.insert", snapshot, deleted, textClaims);
         return planTrackedInsert(index, op, anchor, snapshot);
       case "tracked.delete":
-        claimAnchor(index, anchor, "tracked.delete", textClaims);
+        preResolveParagraphOp(index, anchor, "tracked.delete", snapshot, deleted, textClaims);
         return planTrackedFindOp(index, op, anchor, snapshot, true);
       case "tracked.replace":
-        claimAnchor(index, anchor, "tracked.replace", textClaims);
+        preResolveParagraphOp(index, anchor, "tracked.replace", snapshot, deleted, textClaims);
         return planTrackedFindOp(index, op, anchor, snapshot, false);
       case "tracked.set_style":
-        claimAnchor(index, anchor, "tracked.set_style", textClaims);
+        preResolveParagraphOp(index, anchor, "tracked.set_style", snapshot, deleted, textClaims);
         return planTrackedSetStyle(index, op, anchor, snapshot);
       case "footer.set_page_number":
+        rejectRedundantAnchor(index, kind, anchor, snapshot.ctx != null);
         return planFooterPageNumber(index, op);
       case "header.set_text":
+        rejectRedundantAnchor(index, kind, anchor, snapshot.ctx != null);
         return planHeaderSetText(index, op);
       case "comment.add":
+        preResolveParagraphOp(index, anchor, null, snapshot, deleted, textClaims);
         return planCommentAdd(index, op, anchor, snapshot);
       case "comment.reply":
+        rejectRedundantAnchor(index, kind, anchor, snapshot.ctx != null);
         return planCommentReply(index, op, snapshot);
       default:
         throw new PatchException(
@@ -237,11 +380,59 @@ public final class PatchEngine {
     }
   }
 
-  /** 同锚点改文本独占：tracked.* 与 replace_text 共用。第二个认领者整体拒绝（零写入），提示拆成两次 edit_document。 */
+  /** 严格模式段落锚点操作的前置解析：先核锚点本身与批前身份，再查批内已删与同锚点改文本独占，避免两个裸值先撞独占导致拿不到精确错误码。 */
+  private static void preResolveParagraphOp(
+      int index,
+      String anchor,
+      String claimKind,
+      Snapshot snapshot,
+      Set<String> deleted,
+      Map<String, Integer> textClaims) {
+    if (snapshot.ctx == null) {
+      if (claimKind != null) {
+        claimAnchor(index, anchor, claimKind, textClaims, false);
+      }
+      return;
+    }
+    snapshot.requireParagraph(anchor, index);
+    if (deleted.contains(anchor)) {
+      throw new PatchException(
+          ToolResultCode.INVALID_ARGUMENT,
+          "op[" + index + "] 锚点 " + anchor + " 已被本 patch 前序 op 删除，不能再用");
+    }
+    if (claimKind != null) {
+      claimAnchor(index, anchor, claimKind, textClaims, true);
+    }
+  }
+
+  /** 严格模式无位置操作误带非空 anchor 拒绝（null 或空白视为省略）。 */
+  private static void rejectRedundantAnchor(int index, String kind, String anchor, boolean strict) {
+    if (strict && anchor != null && !anchor.isEmpty()) {
+      String hint = "comment.reply".equals(kind) ? "（comment.reply 请改用 comment_id 寻址）" : "";
+      throw new PatchException(
+          ToolResultCode.INVALID_ARGUMENT,
+          "op["
+              + index
+              + "] "
+              + kind
+              + " 无需位置 anchor"
+              + hint
+              + "，请移除冗余 anchor 字段，或用 insert 的 position=before/after 明确插入位置");
+    }
+  }
+
+  /** 同锚点改文本独占：tracked.* 与 replace_text 共用。第二个认领者整体拒绝（零写入），提示拆批并重读。 */
   private static void claimAnchor(
-      int index, String anchor, String kind, Map<String, Integer> claims) {
+      int index, String anchor, String kind, Map<String, Integer> claims, boolean strict) {
     if (anchor == null || anchor.isEmpty()) {
-      throw new PatchException("op[" + index + "] " + kind + " 需要 anchor（段落短 ID）");
+      throw new PatchException(
+          "op["
+              + index
+              + "] "
+              + kind
+              + " 需要 anchor（"
+              + (strict ? "完整段落锚点 pN@读取标识" : "段落短 ID")
+              + "）");
     }
     Integer previous = claims.putIfAbsent(anchor, index);
     if (previous != null) {
@@ -253,12 +444,18 @@ public final class PatchEngine {
               + " 已被 op["
               + previous
               + "] 认领——同一批 ops 里每个段落至多一个改文本 op（tracked.*/replace_text），"
-              + "请拆成两次 edit_document 依次调用");
+              + "请拆成两次 edit_document 调用，且两次正式写入之间必须重新 read_document 获取新完整锚点"
+              + "（前一次正式写入会使本次读取锚点失效）");
     }
   }
 
   private static PlannedOp planInsert(
-      int index, Map<String, Object> op, String anchor, Snapshot snapshot, StyleProfile p) {
+      int index,
+      Map<String, Object> op,
+      String anchor,
+      Snapshot snapshot,
+      StyleProfile p,
+      Set<String> deleted) {
     String position =
         op.get("position") == null ? "end" : String.valueOf(op.get("position")).trim();
     String block = str(op, "block", index);
@@ -275,9 +472,23 @@ public final class PatchEngine {
       case "before":
       case "after":
         anchorParagraph = snapshot.requireParagraph(anchor, index);
+        if (snapshot.ctx != null && deleted.contains(anchor)) {
+          throw new PatchException(
+              ToolResultCode.INVALID_ARGUMENT,
+              "op[" + index + "] 锚点 " + anchor + " 已被本 patch 前序 op 删除，不能再用");
+        }
         break;
       case "start":
       case "end":
+        if (snapshot.ctx != null && anchor != null && !anchor.isEmpty()) {
+          throw new PatchException(
+              ToolResultCode.INVALID_ARGUMENT,
+              "op["
+                  + index
+                  + "] insert position="
+                  + position
+                  + " 无需 anchor，请移除冗余 anchor 或用 position=before/after 明确插入位置");
+        }
         anchorParagraph = null;
         break;
       default:
@@ -419,6 +630,7 @@ public final class PatchEngine {
   private static PlannedOp planDelete(
       int index, Map<String, Object> op, String anchor, Snapshot snapshot, Set<String> deleted) {
     Paragraph paragraph = snapshot.requireParagraph(anchor, index);
+    snapshot.deletes.add(new DeleteRef(index, anchor, paragraph));
     deleted.add(anchor);
     return new PlannedOp("delete " + anchor) {
       @Override
@@ -461,8 +673,8 @@ public final class PatchEngine {
     if (style != null && !"body".equals(style) && !"heading".equals(style)) {
       String example =
           style.contains("=")
-              ? "；对齐/行距是独立字段：{\"op\":\"set_style\",\"anchor\":\"p0\",\"align\":\"center\"}"
-              : "；bold/italic 是独立布尔字段：{\"op\":\"set_style\",\"anchor\":\"p0\",\"bold\":true}";
+              ? "；对齐/行距是独立字段：{\"op\":\"set_style\",\"anchor\":\"p0@7cd41a036b29e50f\",\"align\":\"center\"}"
+              : "；bold/italic 是独立布尔字段：{\"op\":\"set_style\",\"anchor\":\"p0@7cd41a036b29e50f\",\"bold\":true}";
       throw new PatchException(
           "op["
               + index
@@ -539,6 +751,9 @@ public final class PatchEngine {
     Table table = snapshot.requireTable(anchor, index);
     int row = intValue(op.get("row"), index, "row");
     int col = intValue(op.get("col"), index, "col");
+    if (snapshot.ctx != null) {
+      checkStrictTableCell(snapshot.ctx, table, anchor, row, col, index);
+    }
     String text = str(op, "text", index);
     if (row < 0 || row >= table.rows().size()) {
       throw new PatchException(
@@ -549,6 +764,12 @@ public final class PatchEngine {
       throw new PatchException(
           "op[" + index + "] " + anchor + " col " + col + " 越界（该行共 " + cols + " 列）");
     }
+    // 记录合法 set_cell 的现有首段（只读 cell.paragraphs()，无首段不创建），供回复冲突统一检查。
+    io.github.nondirectional.docx.core.api.table.Cell targetCell =
+        table.rows().get(row).cells().get(col);
+    List<Paragraph> cellParas = targetCell.paragraphs();
+    Paragraph firstPara = cellParas.isEmpty() ? null : cellParas.get(0);
+    snapshot.cellEdits.add(new CellEditRef(index, anchor + " r" + row + "c" + col, firstPara));
     // text 按 Markdown 行内标记解析：**任务** → 文本「任务」+ 加粗 run（Markdown 是内容语言）。
     List<MarkdownDoc.Span> spans = MarkdownParser.parseInline(text);
     return new PlannedOp("table.set_cell " + anchor + " r" + row + "c" + col) {
@@ -749,6 +970,63 @@ public final class PatchEngine {
     };
   }
 
+  /** 严格模式 table.set_cell 读时坐标、投影可写性、批前当前格身份三重核对。 */
+  private static void checkStrictTableCell(
+      ReadContext ctx, Table table, String anchor, int row, int col, int index) {
+    ReadSnapshot.TableAnchor entry = ctx.readSnapshot.table(anchor);
+    if (entry == null) {
+      throw new PatchException(
+          ToolResultCode.STALE_REF,
+          "op[" + index + "] 表格锚点 " + anchor + " 无有效表格记录，请重新 read_document 并按内容选择新锚点");
+    }
+    if (row < 0 || row >= entry.rowCount() || col < 0 || col >= entry.rowCellCounts().get(row)) {
+      throw new PatchException(
+          ToolResultCode.INVALID_ARGUMENT,
+          "op["
+              + index
+              + "] "
+              + anchor
+              + " 单元格坐标 ("
+              + row
+              + ","
+              + col
+              + ") 在读取时已越界（读取时共 "
+              + entry.rowCount()
+              + " 行，各行真实格数 "
+              + entry.rowCellCounts()
+              + "）");
+    }
+    Object expectedRaw = entry.cellRaw(row, col);
+    if (expectedRaw == null) {
+      throw new PatchException(
+          ToolResultCode.INVALID_ARGUMENT,
+          "op["
+              + index
+              + "] "
+              + anchor
+              + " 的单元格 ("
+              + row
+              + ","
+              + col
+              + ") 未在 read_document 视图中完整投影（补白格或未投影额外列），不可写");
+    }
+    if (row >= table.rows().size()
+        || col >= table.rows().get(row).cells().size()
+        || table.rows().get(row).cells().get(col).raw() != expectedRaw) {
+      throw new PatchException(
+          ToolResultCode.STALE_REF,
+          "op["
+              + index
+              + "] 表格锚点 "
+              + anchor
+              + " 的单元格 ("
+              + row
+              + ","
+              + col
+              + ") 在读取后已消失或被其他格占用，请重新 read_document 并按内容选择新锚点");
+    }
+  }
+
   /**
    * tracked.set_style：以修订方式（rPrChange）变更<b>既有文字</b>的 bold/italic（v5）。
    *
@@ -773,7 +1051,7 @@ public final class PatchEngine {
           "op["
               + index
               + "] tracked.set_style 未指定任何格式变更；需至少提供 bold 或 italic（true 设置 / false 取消），"
-              + "如 {\"op\":\"tracked.set_style\",\"anchor\":\"p0\",\"find\":\"逾期率\",\"bold\":true,"
+              + "如 {\"op\":\"tracked.set_style\",\"anchor\":\"p0@7cd41a036b29e50f\",\"find\":\"逾期率\",\"bold\":true,"
               + "\"author\":\"审查员\"}");
     }
     String current = paragraph.text();
@@ -789,7 +1067,7 @@ public final class PatchEngine {
               + "」（实际: "
               + current
               + "）；find 是段内既有文字的精确子串，正确写法如 "
-              + "{\"op\":\"tracked.set_style\",\"anchor\":\"p0\",\"find\":\"逾期率\",\"bold\":true,"
+              + "{\"op\":\"tracked.set_style\",\"anchor\":\"p0@7cd41a036b29e50f\",\"find\":\"逾期率\",\"bold\":true,"
               + "\"author\":\"审查员\"}");
     }
     precheckRanges(index, "tracked.set_style", paragraph, anchor, ranges);
@@ -939,19 +1217,20 @@ public final class PatchEngine {
   }
 
   /**
-   * comment.reply（v6）：回复一条既有<b>根批注</b>（core {@code Comments.reply}）。
+   * comment.reply：回复一条既有<b>根批注</b>（core {@code Comments.reply}）。
    *
-   * <p>按 {@code comment_id} 寻址（{@code read_document} 批注行的 {@code #N}，容忍前导 {@code #}）——
+   * <p>按 {@code comment_id} 寻址（{@code read_document} 批注行的 {@code #N}，容忍一个前导 {@code #}）——
    * 回复挂在批注上而不是段落上，故<b>不需要 anchor</b>、不占段落锚点（与 {@code footer.set_page_number}/{@code
-   * header.set_text} 同型），可与正文 op 同批；也不改段落文本，不受同锚点改文本独占约束。
+   * header.set_text} 同型），也不改段落文本、不受同锚点改文本独占约束（但同批不能破坏父锚点所在位置，见 {@link #checkReplyConflicts}）。
    *
-   * <p>preflight 读文档校验（零写入）：id 归一化后为空、批注不存在、目标是回复（MVP 只做一级回复）都在这里整体拒绝。执行期 core 的 {@code
-   * replyToComment} 不应出现可预期失败。返回值在此丢弃——模型要核对应走 {@code read_document}（与 {@code comment.add}
-   * 只记锚点同姿态）。
+   * <p>preflight 只读校验（零写入）：id 归一化后为空、批注不存在、目标是回复（编译器只回根批注，Java 层多级回复不在编译器开放）都在此整体拒绝； 确认是根批注后调用 core
+   * 只读 {@code Comments.validateReplyTarget} 预检父起点/终点/引用唯一、同段直接子节点与层级结构， 已知结构损坏转 {@code
+   * INVALID_ARGUMENT} 拒绝，不把未知运行期写入异常伪装成预检失败。执行期在 {@code PlannedOp.execute} 内重新定位并调用 {@code
+   * Comments.reply}。
    */
   private static PlannedOp planCommentReply(int index, Map<String, Object> op, Snapshot snapshot) {
     String rawId = op.get("comment_id") == null ? "" : String.valueOf(op.get("comment_id")).trim();
-    // 模型常直接复制读侧的「#N」——归一化掉前导 #，避免一次无谓失败（不承诺接受 id=3 等其它形态）
+    // 模型常直接复制读侧的「#N」——归一化掉一个前导 #，避免一次无谓失败（不承诺接受 id=3 等其它形态）
     if (rawId.startsWith("#")) {
       rawId = rawId.substring(1).trim();
     }
@@ -976,10 +1255,33 @@ public final class PatchEngine {
               + index
               + "] 批注 #"
               + rawId
-              + " 本身是回复，MVP 只支持回复根批注（请回复其根批注 #"
+              + " 本身是回复，编译器只支持回复根批注（请回复其根批注 #"
               + parent.parentId().get()
               + "）");
     }
+    try {
+      snapshot.doc.comments().validateReplyTarget(rawId);
+    } catch (java.util.NoSuchElementException e) {
+      String reason = e.getMessage() == null ? "批注条目缺失" : e.getMessage();
+      throw new PatchException(
+          ToolResultCode.INVALID_ARGUMENT,
+          "op[" + index + "] 批注 #" + rawId + " 无法回复：" + reason + "（请先用 read_document 核对批注列表与 id）",
+          e);
+    } catch (io.github.nondirectional.docx.core.api.exception.UnsupportedFeatureException
+        | io.github.nondirectional.docx.core.api.exception.DocxOperationException e) {
+      String reason = e.getMessage() == null ? "批注锚点结构异常" : e.getMessage();
+      throw new PatchException(
+          ToolResultCode.INVALID_ARGUMENT,
+          "op["
+              + index
+              + "] 批注 #"
+              + rawId
+              + " 父锚点结构不支持回复："
+              + reason
+              + "（请先用 read_document 核对批注结构或更换回复目标）",
+          e);
+    }
+    snapshot.replies.add(new ReplyRef(index, rawId));
     String commentId = rawId;
     return new PlannedOp("comment.reply #" + commentId + " 「" + text + "」") {
       @Override
@@ -1258,17 +1560,74 @@ public final class PatchEngine {
 
   // ==================== 内部结构 ====================
 
-  /** preflight 期对文档的一次快照：短 ID → 活对象。 */
+  /** C3 冲突记录：一次 comment.reply 的计划下标与归一化父批注 id。 */
+  private static final class ReplyRef {
+    private final int opIndex;
+    private final String commentId;
+
+    private ReplyRef(int opIndex, String commentId) {
+      this.opIndex = opIndex;
+      this.commentId = commentId;
+    }
+  }
+
+  /** C3 冲突记录：一次 delete 的计划下标、完整锚点与批前目标段对象。 */
+  private static final class DeleteRef {
+    private final int opIndex;
+    private final String anchor;
+    private final Paragraph paragraph;
+
+    private DeleteRef(int opIndex, String anchor, Paragraph paragraph) {
+      this.opIndex = opIndex;
+      this.anchor = anchor;
+      this.paragraph = paragraph;
+    }
+  }
+
+  /** C3 冲突记录：一次 table.set_cell 的计划下标、位置描述与批前目标单元格首段（可为 null，不创建段落）。 */
+  private static final class CellEditRef {
+    private final int opIndex;
+    private final String positionDesc;
+    private final Paragraph firstPara;
+
+    private CellEditRef(int opIndex, String positionDesc, Paragraph firstPara) {
+      this.opIndex = opIndex;
+      this.positionDesc = positionDesc;
+      this.firstPara = firstPara;
+    }
+  }
+
+  /** 严格读取上下文：非 null 表示严格快照模式（即使 readSnapshot 为 null 也不回退位置模式）。 */
+  private static final class ReadContext {
+    private final ReadSnapshot readSnapshot;
+    private final long currentGeneration;
+
+    private ReadContext(ReadSnapshot readSnapshot, long currentGeneration) {
+      this.readSnapshot = readSnapshot;
+      this.currentGeneration = currentGeneration;
+    }
+  }
+
+  /** preflight 期对文档的一次批前快照：位置短 ID → 批前活对象（序号口径与 bodyElements 一致）。 */
   private static final class Snapshot {
 
     /** 活文档本身：comment.reply 的批注存在性校验需要按 id 查批注（无段落/表格锚点可用）。 */
     final Document doc;
 
+    final ReadContext ctx;
+
     final Map<String, Paragraph> paragraphs = new HashMap<>();
     final Map<String, Table> tables = new HashMap<>();
 
-    Snapshot(Document doc) {
+    /** C3 同批冲突检查收集：仅记录通过自身预检的合法计划项。 */
+    final List<ReplyRef> replies = new ArrayList<>();
+
+    final List<DeleteRef> deletes = new ArrayList<>();
+    final List<CellEditRef> cellEdits = new ArrayList<>();
+
+    Snapshot(Document doc, ReadContext ctx) {
       this.doc = doc;
+      this.ctx = ctx;
       int p = 0;
       int t = 0;
       for (var element : doc.bodyElements()) {
@@ -1281,6 +1640,9 @@ public final class PatchEngine {
     }
 
     Paragraph requireParagraph(String anchor, int index) {
+      if (ctx != null) {
+        return requireStrictParagraph(anchor, index);
+      }
       Paragraph paragraph = anchor == null ? null : paragraphs.get(anchor);
       if (paragraph == null) {
         throw new PatchException(
@@ -1296,12 +1658,125 @@ public final class PatchEngine {
     }
 
     Table requireTable(String anchor, int index) {
+      if (ctx != null) {
+        return requireStrictTable(anchor, index);
+      }
       Table table = anchor == null ? null : tables.get(anchor);
       if (table == null) {
         throw new PatchException(
             "op[" + index + "] 表格锚点 " + anchor + " 不存在（共 " + tables.size() + " 个表格）");
       }
       return table;
+    }
+
+    private Paragraph requireStrictParagraph(String anchor, int index) {
+      String token = anchor == null ? null : anchor.trim();
+      ReadSnapshot rs = checkStrictAnchor(token, index, 'p');
+      ReadSnapshot.ParagraphAnchor entry = rs.paragraph(token);
+      if (entry == null) {
+        throw new PatchException(
+            ToolResultCode.INVALID_REF,
+            "op["
+                + index
+                + "] 锚点 "
+                + token
+                + " 未在本次 read_document 视图中完整展示（可能被截断或未签发），"
+                + "请复制完整已展示锚点，必要时调大 max_chars 重新 read_document");
+      }
+      Paragraph paragraph = paragraphs.get("p" + entry.index());
+      if (paragraph == null || paragraph.raw() != entry.raw()) {
+        throw new PatchException(
+            ToolResultCode.STALE_REF,
+            "op["
+                + index
+                + "] 锚点 "
+                + token
+                + " 指向的段落位置或对象在读取后已变化（位置被占用或原对象已移动/删除），"
+                + "请重新 read_document 并按内容选择新锚点");
+      }
+      return paragraph;
+    }
+
+    private Table requireStrictTable(String anchor, int index) {
+      String token = anchor == null ? null : anchor.trim();
+      ReadSnapshot rs = checkStrictAnchor(token, index, 't');
+      ReadSnapshot.TableAnchor entry = rs.table(token);
+      if (entry == null) {
+        throw new PatchException(
+            ToolResultCode.INVALID_REF,
+            "op["
+                + index
+                + "] 表格锚点 "
+                + token
+                + " 未在本次 read_document 视图中完整展示（可能被截断或表格未完整展示），"
+                + "请复制完整已展示锚点，必要时调大 max_chars 重新 read_document");
+      }
+      Table table = tables.get("t" + entry.index());
+      if (table == null || table.raw() != entry.raw()) {
+        throw new PatchException(
+            ToolResultCode.STALE_REF,
+            "op["
+                + index
+                + "] 表格锚点 "
+                + token
+                + " 指向的表格位置或对象在读取后已变化（原表移动/删除或位置被另一表占用），"
+                + "请重新 read_document 并按内容选择新锚点");
+      }
+      return table;
+    }
+
+    /** 严格锚点 1–4 步核对：缺参/格式（INVALID_REF）→ 类型（REF_TYPE_MISMATCH）→ 快照归属（STALE_REF）。 */
+    private ReadSnapshot checkStrictAnchor(String token, int index, char expectedType) {
+      String label = expectedType == 'p' ? "段落" : "表格";
+      if (token == null || token.isEmpty()) {
+        throw new PatchException(
+            ToolResultCode.INVALID_ARGUMENT,
+            "op["
+                + index
+                + "] 缺少必填"
+                + label
+                + "锚点 anchor，请从 read_document 视图复制完整锚点（如 "
+                + (expectedType == 'p' ? "p0@7cd41a036b29e50f" : "t0@7cd41a036b29e50f")
+                + "）");
+      }
+      if (!FULL_ANCHOR_PATTERN.matcher(token).matches()) {
+        throw new PatchException(
+            ToolResultCode.INVALID_REF,
+            "op["
+                + index
+                + "] 锚点 \""
+                + token
+                + "\" 格式非法，不是完整锚点（语法 [pt](0|[1-9][0-9]*)@[0-9a-f]{16}）；"
+                + "请从 read_document 视图复制完整 token（如 p0@7cd41a036b29e50f），截断时调大 max_chars 重读");
+      }
+      if (token.charAt(0) != expectedType) {
+        throw new PatchException(
+            ToolResultCode.REF_TYPE_MISMATCH,
+            "op["
+                + index
+                + "] 锚点 "
+                + token
+                + " 是"
+                + (token.charAt(0) == 't' ? "表格" : "段落")
+                + "锚点，当前操作需要"
+                + label
+                + "锚点；请从 read_document 复制对应类型的完整锚点");
+      }
+      ReadSnapshot rs = ctx.readSnapshot;
+      if (rs == null
+          || rs.documentIdentity() != doc.raw()
+          || rs.generation() != ctx.currentGeneration
+          || !token.substring(token.indexOf('@') + 1).equals(rs.viewId())) {
+        throw new PatchException(
+            ToolResultCode.STALE_REF,
+            "op["
+                + index
+                + "] 锚点 "
+                + token
+                + " 已失效或不属于当前句柄本次读取（未读、旧读、跨句柄或正式写入/换文档后失效），"
+                + "请重新 read_document 并按内容选择新锚点");
+      }
+      return rs;
     }
   }
 

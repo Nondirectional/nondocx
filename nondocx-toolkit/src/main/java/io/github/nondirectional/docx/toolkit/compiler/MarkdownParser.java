@@ -119,13 +119,14 @@ public final class MarkdownParser {
         i = j;
         continue;
       }
-      Matcher bullet = LIST_BULLET.matcher(lines[i]);
+      // 列表行同样剥掉行尾锚点注释，但保留 lines[i] 的前导缩进（line 已 trim 会丢列表层级）
+      Matcher bullet = LIST_BULLET.matcher(TRAILING_COMMENT.matcher(lines[i]).replaceFirst(""));
       if (bullet.matches()) {
         blocks.add(parseListItem(ListKind.BULLET, bullet.group(1).length(), bullet.group(2)));
         i++;
         continue;
       }
-      Matcher number = LIST_NUMBER.matcher(lines[i]);
+      Matcher number = LIST_NUMBER.matcher(TRAILING_COMMENT.matcher(lines[i]).replaceFirst(""));
       if (number.matches()) {
         blocks.add(parseListItem(ListKind.NUMBERED, number.group(1).length(), number.group(2)));
         i++;

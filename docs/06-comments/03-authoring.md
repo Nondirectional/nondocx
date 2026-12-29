@@ -89,11 +89,41 @@ Comment reply = doc.comments().reply(root.id(), "审阅者乙", "已补充,见�
 System.out.println(reply.parentId().get());   // root.id() —— 回复了根批注
 ```
 
-**回复 = 普通批注 + 线程关系**。创作四步：
+**回复 = 普通批注 + 线程关系**。写入前先只读校验，校验通过后才执行创作四步：
+
+**第 0 步（前置校验，零副作用）**：`reply` 与公共只读方法 `doc.comments().validateReplyTarget(parentId)` **共用同一个内部父锚点定位器**（`reply` 执行时重新定位，不信任先前缓存）：
+
+- `comments.xml` 中该 `w:id` 的 `w:comment` 条目**恰好 1 个**（0 个抛 `NoSuchElementException`，多于 1 个拒绝）。
+- 正文树（含表格单元格内段落）中该 id 的 `commentRangeStart`、`commentRangeEnd`、`w:commentReference` **各恰好 1 个**，且起点、终点、引用 run 三者都在**同一个 `w:p` 的直接子节点层**：
+  - 起点和终点直接父节点是该 `w:p` 且无嵌套子元素；
+  - `commentReference` 直接父元素是一个独立 `w:r`，该 `w:r` 直接父节点也是同一个 `w:p`，且 `w:r` 内仅允许可选单个 `w:rPr`（首位）+ 单个该 id 的 `w:commentReference`——不夹带文字 `w:t`、图形、嵌套 run 或其它标记；
+  - 兄弟顺序为 **起点在前、终点在后、引用 run 最后**（三者之间可有正文或其他合法批注）。
+- 校验全程**纯只读**：不创建 `comments` 或扩展部件、不分配批注 ID、不补父 `w14:paraId`、不写作者或 RSID。
+
+校验未通过直接抛异常（异常矩阵见 §5），**零副作用**：正文 XML、父批注属性、批注条目数、part 与关系、同一文档此前已成功的未保存改动均不变。通过后才进入原四步：
 
 1. comments.xml 加回复条目（同普通批注），给其内首段补 `w14:paraId`
-2. 正文锚点：在父批注 `commentRangeStart` 后插新 `commentRangeStart`；在父批注引用 run 后插新 `commentRangeEnd` + 引用 run（回复范围紧贴父范围、几乎重合）
-3. 检查父批注 paraId：无则补（否则 paraIdParent 链断）
+2. 正文锚点写为**同段 `w:p` 的直接子节点兄弟**（用命名空间感知的 DOM `createElementNS` + `insertBefore` 只插入新建节点、不移动或删除既有节点，直接挂在父段落的段级子节点位置，不嵌进父标记或父 run 内部）：
+   - 子 `commentRangeStart` **紧跟父 `commentRangeStart`**（在父 start 原下一个兄弟之前）；
+   - 子 `commentRangeEnd` 与**新建的独立引用 `w:r`（内写该子 id 的 `w:commentReference`）依次紧跟父引用 run**（即顺序为 `父 ref run` → `子 end` → `子 ref run`）。
+   - 不重建整段、不统一追加到段尾、不改动原有正文 run 与已有批注标记。
+
+   父 A（`id=0`）正文为「正文」、新增回复 B（`id=1`）后结构为：
+
+   ```xml
+   <w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+     <w:commentRangeStart w:id="0"/>
+     <w:commentRangeStart w:id="1"/>
+     <w:r><w:t>正文</w:t></w:r>
+     <w:commentRangeEnd w:id="0"/>
+     <w:r><w:commentReference w:id="0"/></w:r>
+     <w:commentRangeEnd w:id="1"/>
+     <w:r><w:commentReference w:id="1"/></w:r>
+   </w:p>
+   ```
+
+   Java 多级回复紧邻插入顺序：A 先收 B、再收 C，随后 B 收 D 时，起点读取顺序为 `A,C,B,D`，终点与引用 run 按同序成对出现；`B→A`、`C→A`、`D→B` 的直接父子关系由 `commentsExtended.xml` 表达（Java `reply` 支持多级回复，编译器 op 只回根批注）。
+3. 仅在成功路径检查父批注 paraId：无则补（否则 paraIdParent 链断）——失败路径和 `validateReplyTarget` 绝不补
 4. 四 part 追加线程关系 + durableId/dateUtc
 
 ### 线程关系靠 paraId（不是 comment id）
@@ -106,7 +136,7 @@ System.out.println(reply.parentId().get());   // root.id() —— 回复了根�
                    <!-- 回复 paraId -->          <!-- 父批注 paraId -->
 ```
 
-读侧要得「回复的 parentId（父 comment id）」需两步 join（[02 §4](./02-read.md)）。创作侧 `replyToComment` 负责：给回复批注补 paraId、补父批注 paraId（若无）、在 commentsExtended 写 paraIdParent。
+读侧要得「回复的 parentId（父 comment id）」需两步 join（[02 §4](./02-read.md)）。创作侧 `replyToComment` 负责：先经共享定位器校验父锚点（不合格直接抛 `UnsupportedFeatureException`，零副作用），再给回复批注补 paraId、在成功路径补父批注 paraId（若无）、写同段兄弟锚点并在 commentsExtended 写指向**直接父批注**首段 paraId 的 `paraIdParent`。
 
 ### 四 part 自维护（POI 零支持）
 
@@ -149,6 +179,18 @@ doc.comments().reply("999", "乙", "回复");  // NoSuchElementException（父�
 ```
 
 author 必传（与 tracked-changes 的创作 API 对称）；date / w:id / paraId / durableId 自动分配；text 允许空串（写出空正文批注）。
+
+`validateReplyTarget` 与 `reply` 对父锚点的异常与副作用契约：
+
+| 条件 | `validateReplyTarget(parentId)` | `reply(parentId, author, text)` |
+|---|---|---|
+| `parentId == null` | `IllegalArgumentException` | `IllegalArgumentException` |
+| `author` null 或空白、`text` null | 不涉及（纯只读） | `IllegalArgumentException`（沿用原参数校验） |
+| `comments.xml` 中不存在该 `parentId`（含无 comments part） | `java.util.NoSuchElementException` | `java.util.NoSuchElementException` |
+| 父条目在 `comments.xml` 重复，或正文锚点缺失/重复/跨段/非 `w:p` 直接子节点/顺序颠倒/引用 run 不独立或混文字嵌套/旧嵌套结构 | `UnsupportedFeatureException`（消息含批注 ID 与具体结构原因） | `UnsupportedFeatureException`（同一定位器，在生成任何 ID、条目、paraId、RSID、part 之前抛出） |
+
+- **不要只用 `Comments.get(id)` 判断能否回复**：`get`/`list` 是容错读（孤儿批注也会返回），不检查上述正文锚点同级结构；能否写回复以 `validateReplyTarget` 为准。
+- **历史坏文档容错读**：打开存在旧嵌套或坏锚点的 docx 不会自动迁移 XML，`comments().list()`、`get(id)` 仍按原容错口径可读；只对写入回复做严格拦截。
 
 ---
 

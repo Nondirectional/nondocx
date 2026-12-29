@@ -14,7 +14,10 @@ import io.github.nondirectional.docx.core.internal.util.Objects;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import org.apache.poi.xwpf.usermodel.IBodyElement;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
+import org.apache.poi.xwpf.usermodel.XWPFTable;
+import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTP;
 
 /**
  * Internal API — subject to change without notice.
@@ -67,9 +70,15 @@ public final class DocumentCompareSupport {
     int newCount = Math.max(0, newEnd - newStart + 1);
     int common = Math.min(oldCount, newCount);
 
-    for (int i = 0; i < newCount - common; i++) {
-      Paragraph source = newParagraphs.get(newStart + common + i);
-      insertParagraphBeforeAnchor(result, nextOldAnchorIndex, source, author);
+    if (newCount > common) {
+      insertNewParagraphs(
+          newParagraphs,
+          result,
+          author,
+          newStart + common,
+          newCount - common,
+          oldParagraphs.size(),
+          nextOldAnchorIndex);
     }
 
     for (int oldIndex = oldEnd; oldIndex >= oldStart + common; oldIndex--) {
@@ -137,31 +146,51 @@ public final class DocumentCompareSupport {
     paragraph.addDeletion(author, deleted);
   }
 
-  private static void insertParagraphBeforeAnchor(
-      Document result, int nextOldAnchorIndex, Paragraph source, String author) {
-    UniformParagraphStyle style = uniformParagraphStyle(source);
-    if (style == null) {
-      return;
-    }
-    Paragraph inserted = createParagraphBeforeAnchor(result, nextOldAnchorIndex);
-    copyParagraphProperties(source, inserted);
-    String text = source.text();
-    if (!text.isEmpty()) {
-      Run insertedRun = inserted.addInsertion(author, text);
-      applyStyle(insertedRun, style.style);
+  private static void insertNewParagraphs(
+      List<Paragraph> newParagraphs,
+      Document result,
+      String author,
+      int firstNewIndex,
+      int count,
+      int oldParagraphCount,
+      int nextOldAnchorIndex) {
+    // 整个差异区间只判断一次是否位于文末，避免首次追加后段数变化导致定位路径切换
+    boolean atEnd = nextOldAnchorIndex == oldParagraphCount;
+    int insertAt = atEnd ? -1 : modeledBodyIndexOfSuccessor(result, nextOldAnchorIndex);
+    for (int i = 0; i < count; i++) {
+      Paragraph source = newParagraphs.get(firstNewIndex + i);
+      UniformParagraphStyle style = uniformParagraphStyle(source);
+      if (style == null) {
+        continue;
+      }
+      Paragraph inserted = atEnd ? result.addParagraph() : result.insertParagraph(insertAt);
+      if (!atEnd) {
+        insertAt++;
+      }
+      copyParagraphProperties(source, inserted);
+      String text = source.text();
+      if (!text.isEmpty()) {
+        Run insertedRun = inserted.addInsertion(author, text);
+        applyStyle(insertedRun, style.style);
+      }
     }
   }
 
-  private static Paragraph createParagraphBeforeAnchor(Document result, int nextOldAnchorIndex) {
-    if (nextOldAnchorIndex >= result.paragraphs().size()) {
-      return result.addParagraph();
+  private static int modeledBodyIndexOfSuccessor(Document result, int nextOldAnchorIndex) {
+    CTP anchorCtp = result.paragraph(nextOldAnchorIndex).raw().getCTP();
+    int bodyIndex = 0;
+    for (IBodyElement element : result.raw().getBodyElements()) {
+      if (element instanceof XWPFParagraph) {
+        if (((XWPFParagraph) element).getCTP() == anchorCtp) {
+          return bodyIndex;
+        }
+        bodyIndex++;
+      } else if (element instanceof XWPFTable) {
+        bodyIndex++;
+      }
     }
-    XWPFParagraph anchor = result.paragraph(nextOldAnchorIndex).raw();
-    int bodyIndex = result.raw().getPosOfParagraph(anchor);
-    if (bodyIndex < 0) {
-      throw new DocxOperationException("无法定位插入锚点段落", "paragraph index " + nextOldAnchorIndex);
-    }
-    return result.insertParagraph(bodyIndex);
+    throw new DocxOperationException(
+        "无法在结果文档中定位新增段落的原后继段落", "nextOldAnchorIndex=" + nextOldAnchorIndex);
   }
 
   private static void copyParagraphProperties(Paragraph source, Paragraph target) {

@@ -217,10 +217,10 @@ check_quality({
 | 工具 | 作用 |
 |---|---|
 | `create_document` | Markdown 子集 + 样式 profile 一次性编译整份 docx，**替换** doc_id 会话文档（句柄不变、generation+1） |
-| `read_document` | 整篇文档的紧凑 Markdown 视图，行内格式按 `**粗**`/`*斜*`/`<u>下划线</u>` 回显（粗+下划线为 `**<u>…</u>**`，读回可还原），段落/表格带 `<!-- pN -->`/`<!-- tN -->` 短 ID，批注以 `<!-- 批注 pN #id [作者]: 内容 -->` 元数据行紧跟被评段落（回复行带 `回复#父id`，标题段落同样输出），页眉/页脚以 `<!-- 页眉: … -->`/`<!-- 页脚: … -->` 元数据行呈现，修订以文档尾 `<!-- 修订 … -->` 元数据行呈现（无修订不输出），与写侧同构（round-trip） |
-| `validate_document` | 复用 10 项质量检查，输出带 `v1/v2` 编号的问题清单 |
-| `edit_document` | 对既有文档应用一批**原子**编辑 ops（insert/replace_text/delete/set_style/table.set_cell/table.add_row/tracked.*/footer.set_page_number/header.set_text/comment.add/comment.reply），短 ID 锚点，支持 dry_run；`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 按段内从左到右全部非重叠命中统一处理，不支持结构在预检整体拒绝 |
-| `fill_template` | mustache 子集数据填充：`{{key}}` 值替换（跨 run 命中）、`{{#key}}…{{/key}}` 条件块、表格模板行按列表复制（保留格式） |
+| `read_document` | 整篇文档的紧凑 Markdown 视图，行内格式按 `**粗**`/`*斜*`/`<u>下划线</u>` 回显（粗+下划线为 `**<u>…</u>**`，读回可还原），段落/表格带完整锚点 `<!-- pN@16位小写hex -->`/`<!-- tN@16位小写hex -->`（如 `<!-- p1@7cd41a036b29e50f -->`，同一次读取共享同一读取标识），批注以 `<!-- 批注 pN@… #id [作者]: 内容 -->` 元数据行紧跟被评段落（回复行带 `回复#父id`，标题段落同样输出），页眉/页脚以 `<!-- 页眉: … -->`/`<!-- 页脚: … -->` 元数据行呈现，修订以文档尾 `<!-- 修订 … -->` 元数据行呈现（无修订不输出），与写侧同构（round-trip） |
+| `validate_document` | 复用 10 项质量检查，输出带 `v1/v2` 编号的问题清单（只读，不失效位置锚点） |
+| `edit_document` | 对既有文档应用一批编辑 ops（insert/replace_text/delete/set_style/table.set_cell/table.add_row/tracked.*/footer.set_page_number/header.set_text/comment.add/comment.reply）。位置锚点只接受**本句柄最近一次成功 `read_document` 完整展示**的完整锚点；可预见错误在预检整批拒绝、零写入（`dry_run=true` 与正式调用同一预检）；执行期意外异常可能部分写入。支持 `dry_run`；`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 按段内从左到右全部非重叠命中统一处理 |
+| `fill_template` | mustache 子集数据填充：`{{key}}` 值替换（跨 run 命中）、`{{#key}}…{{/key}}` 条件块、表格模板行按列表复制（保留格式）；正式填充成功（含零命中）会清除位置读取快照 |
 | `render_preview` | LibreOffice headless 渲染 PDF/PNG（只读；soffice 路径经 `NONDOCX_SOFFICE` 配置，png 为首页） |
 
 **Markdown 子集**：`#`~`######` 标题（可带 `{align=center|left|right|both}` 行尾属性）、段落、
@@ -256,33 +256,87 @@ create_document({
 })
 ```
 
-**edit_document 的 op 集**（v6，锚点 = `read_document` 的短 ID）：
+#### 完整锚点与调用顺序（v7，第二期严格契约）
 
-```json
-{"op":"insert","anchor":"p3","position":"after","block":"# 小节 {align=center}\n\n正文。"}
-{"op":"replace_text","anchor":"p8","find":"旧文本","text":"新文本"}
-{"op":"replace_text","anchor":"p8","find":"待定","text":"**通过**"}    // 替换后加粗（行内标记）
-{"op":"replace_text","anchor":"p8","find":"逾期率","text":"<u>逾期率</u>"}  // 替换后加下划线（行内标记）
-{"op":"delete","anchor":"p5"}
-{"op":"set_style","anchor":"p8","style":"body"}          // 或 heading；也可只用 align/line_spacing/bold/italic
-{"op":"set_style","anchor":"p8","bold":true}             // 整段字符格式，可与 style/align 叠加
-{"op":"table.set_cell","anchor":"t0","row":1,"col":2,"text":"完成"}
-{"op":"table.add_row","anchor":"t0","cells":["a","b"]}
-{"op":"tracked.replace","anchor":"p1","find":"一百万元","text":"两百万元","author":"审查员"}
-{"op":"tracked.replace","anchor":"p1","find":"待定","text":"**通过**","author":"审查员"}  // 修订也吃行内标记
-{"op":"tracked.insert","anchor":"p1","text":"补充说明。","author":"审查员"}
-{"op":"tracked.delete","anchor":"p1","find":"过期内容","author":"审查员"}
-{"op":"tracked.set_style","anchor":"p2","find":"逾期率","bold":true,"author":"审查员"}  // 格式变更本身算修订(rPrChange)
-{"op":"footer.set_page_number"}                          // format 默认「第 {page} 页」
-{"op":"header.set_text","text":"**机密** 内部文档"}       // 页眉写文本（行内标记）
-{"op":"comment.add","anchor":"p1","text":"金额需复核","author":"审查员"}
-{"op":"comment.reply","comment_id":"3","text":"同意，请补充上季度数据。","author":"复核员"}  // 回复根批注（#N 取读侧批注行）
+- `ops[].anchor` 的完整锚点语法为 `[pt](0|[1-9][0-9]*)@[0-9a-f]{16}`（去两端空白后全串匹配；段、表各自从 0 编号）。必须**原样复制本句柄最近一次成功 `read_document` 完整输出中的注释内 token**（不带 `<!-- -->`）。直接按完整字符串查读取快照，不接受前导零别名，禁止截数字、补全后缀或从正文推导锚点。
+- **严格归属**：只认本句柄当前这次读取。旧读锚点（即使 `expected_generation` 正确）、其他句柄/其他 toolkit 同名 `doc_id` 的锚点、被截断未完整输出的编号一律拒绝。句柄检查（`document_closed`）与显式代次检查（`generation_mismatch`）优先级早于锚点检查，但 `expected_generation` 传对**不能**跳过读取快照与对象身份校验。
+- **读 → 预演 → 执行 → 重读**：
+  1. `read_document` 读目标；若 `truncated=true` 且目标没有完整锚点，调大 `max_chars` 重读后按新结果重新选择**所有**位置。
+  2. 先 `dry_run=true` 预演（`planned` 保留完整输入锚点）；通过后**中间不要 `read_document`**，直接把同一份不可变 `ops` 设 `dry_run=false` 提交。
+  3. 正式成功（含只含无位置 op 的写入）或 `fill_template` 正式成功（含零命中填充）后，本句柄全部旧位置锚点失效；再次编辑前必须重新 `read_document` 选新锚点。
+  4. 失败处理：预检失败返回的 `message` 自带失败项（`op[i]`/锚点或批注 ID）、「文档未被修改」承诺与恢复办法；demo `slimWriteResult` 精简后仍保留这些 `message` 内容。工具失败后按规则停止说明，下一轮规划再重读，禁止把旧序号拼新后缀或自动重放失败批。
+
+```jsonc
+// 第一次 read_document 返回（示意 viewId=7cd41a036b29e50f）：
+// 甲 <!-- p0@7cd41a036b29e50f -->
+// 乙 <!-- p1@7cd41a036b29e50f -->
+// <!-- 批注 p1@7cd41a036b29e50f #3 [审阅者]: 需核对 -->
+// | 项目 | 金额 | ... <!-- t0@7cd41a036b29e50f -->
+// 第 1 步预演（位置操作只用完整锚点，无位置插入省略 anchor）：
+{"doc_id":"doc-1","dry_run":true,"ops":[
+  {"op":"insert","position":"start","block":"丙"},
+  {"op":"replace_text","anchor":"p1@7cd41a036b29e50f","find":"乙","text":"乙方"},
+  {"op":"table.set_cell","anchor":"t0@7cd41a036b29e50f","row":1,"col":1,"text":"120"}
+]}
+// 第 2 步正式执行：把上面同一份 ops 以 dry_run=false 提交 → 正文「丙、甲、乙方」，服务费 120。
+// 预演到正式执行之间不要再 read_document。
+// 第 3 步若要继续删除「乙方」：重新 read_document，假设乙新锚点为 p2@139bdcf42ec86075，再用它提交。
 ```
 
-先 preflight 全部 op 再统一写入：锚点不存在、`find` 不在文中、行列越界、表格块非 end
-插入、引用本 patch 前序删除的锚点、同一锚点多个改文本 op、批注 id 不存在或是回复，以及
-`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 的目标区间越界、拆开 Unicode
-代理对或段落结构不支持安全切片——任一失败 **整体拒绝、零改动**（工具层返回 `INVALID_ARGUMENT` 并注明「文档未被修改」，错误消息带 `op[i]`、锚点与原因，`dry_run=true` 与正式调用使用同一预检）。
+**edit_document 的 op 集**（v7；下面每行是独立 op 形态示意，**同一 `7cd41a036b29e50f` 后缀代表同一次读取**，同批组合时须满足同段改文本独占）：
+
+```json
+{"op":"insert","anchor":"p3@7cd41a036b29e50f","position":"after","block":"# 小节 {align=center}\n\n正文。"}
+{"op":"replace_text","anchor":"p8@7cd41a036b29e50f","find":"旧文本","text":"新文本"}
+{"op":"replace_text","anchor":"p8@7cd41a036b29e50f","find":"待定","text":"**通过**"}
+{"op":"replace_text","anchor":"p8@7cd41a036b29e50f","find":"逾期率","text":"<u>逾期率</u>"}
+{"op":"delete","anchor":"p5@7cd41a036b29e50f"}
+{"op":"set_style","anchor":"p8@7cd41a036b29e50f","style":"body"}
+{"op":"set_style","anchor":"p8@7cd41a036b29e50f","bold":true}
+{"op":"table.set_cell","anchor":"t0@7cd41a036b29e50f","row":1,"col":2,"text":"完成"}
+{"op":"table.add_row","anchor":"t0@7cd41a036b29e50f","cells":["a","b"]}
+{"op":"tracked.replace","anchor":"p1@7cd41a036b29e50f","find":"一百万元","text":"两百万元","author":"审查员"}
+{"op":"tracked.insert","anchor":"p4@7cd41a036b29e50f","text":"补充说明。","author":"审查员"}
+{"op":"tracked.delete","anchor":"p6@7cd41a036b29e50f","find":"过期内容","author":"审查员"}
+{"op":"tracked.set_style","anchor":"p2@7cd41a036b29e50f","find":"逾期率","bold":true,"author":"审查员"}
+{"op":"footer.set_page_number"}
+{"op":"header.set_text","text":"**机密** 内部文档"}
+{"op":"comment.add","anchor":"p7@7cd41a036b29e50f","text":"金额需复核","author":"审查员"}
+{"op":"comment.reply","comment_id":"3","text":"同意，请补充上季度数据。","author":"复核员"}
+```
+
+无位置插入补充示例（省略 `anchor`）：`{"op":"insert","position":"start","block":"文首段"}`、`{"op":"insert","position":"end","block":"文末段"}`（省略 `position` 时默认 `end`）。
+
+各 op 寻址规则：
+
+- **完整段落锚点**（`p…@…`）：`insert` 的 `before/after`、`delete`、`replace_text`、`set_style`、`tracked.insert/delete/replace/set_style`、`comment.add`。
+- **完整表格锚点**（`t…@…`）：`table.set_cell`（另校验 0 起行列及原格 `cell.raw()` 身份：读时坐标越界报 `invalid_argument`，读后行/格消失或换格报 `stale_ref`；参差行补白格与未投影额外列不可写）、`table.add_row`（校验表身份与原表业务条件）。空表可带标记，但保留原空表业务校验。
+- **无位置操作（省略 `anchor`，误带非空 `anchor` 报 `invalid_argument`）**：`insert` 的 `start/end`（省略 `position` 为 `end`）、`footer.set_page_number`、`header.set_text`、`comment.reply`（用 `comment_id`，兼容 `"3"` 和 `"#3"`，与 `anchor` 分开校验）。无位置操作**可以不先 `read_document` 单独执行**，但一旦正式写入成功同样使本句柄旧位置锚点失效。`comment_id` 数字只在当前文档内解释，不提供跨文档保护。
+
+**预检与错误码**（预演与正式共用同一预检；除列明外的句柄/代次检查外，预检失败整批拒绝、零写入并注明「文档未被修改」，错误消息带 `op[i]`、相关锚点/ID 与原因）：
+
+| 条件 | 工具返回 `code` |
+|---|---|
+| 句柄不存在 / 显式 `expected_generation` 不符 | `document_closed` / `generation_mismatch`（沿用原检查优先级） |
+| 缺必填锚点、未知 op、读时坐标越界、普通业务预检失败、无位置 op 误带非空 `anchor`、回复父锚点结构冲突或同批破坏父位置、同锚点多个改文本 op | `invalid_argument` |
+| 裸 `p1`/`t0`、格式错误（如 `p01@…`、大写 hex）、当前 viewId 下编号未展示或被截断 | `invalid_ref` |
+| 段操作传 `t…@…` 或表操作传 `p…@…` | `ref_type_mismatch` |
+| 正确格式但当前句柄无读取快照、来自旧读/其他文档、`viewId`/代次/文档实例或目标位置 `raw()` 对象身份已改变（如读后位置被另一段/另一格占用） | `stale_ref` |
+
+**读取快照失效矩阵**（`ReferenceContext` 按 `docId` 保管快照，与细粒度 `ElementResolver`/`RunRef` 分离——清读取快照不会使 `RunRef` 失效）：
+
+| 事件 | 当前句柄位置读取快照 |
+|---|---|
+| 再次成功 `read_document`（即使内容、`max_chars` 相同） | 替换为新 `viewId` 快照，旧值全部失效（其他句柄不受影响） |
+| `dry_run=true` 成功预演、已知预检拒绝、`read_document` 失败、`validate_document`、预览、保存 | 保留（拒绝不消耗快照；下次使用仍校验对象身份） |
+| 正式 `edit_document` 成功（含无位置写入）、正式 `fill_template` 成功（含零命中） | 清除（不增加 generation，不清除 `RunRef`） |
+| 写入阶段意外异常（可能部分写入） | 清除；返回「可能部分修改」提示，不声称已回滚 |
+| 成功 `create_document`、`reopen`、`close_docx`（句柄换文档/关闭） | 随 `ReferenceContext.invalidate(docId)` 一并释放；替换前构造失败保留旧文档与旧快照 |
+| full 模式细粒度写、`session.getDocument` 绕过工具直接改 POI | 不强求各入口通知；使用时按当前批次对象身份核对（目标移动/删除/换对象/换格即拒绝） |
+
+**底层 Java 位置入口（兼容保留）**：`MarkdownView.render(Document, int)` 仍输出 `<!-- pN -->`/`<!-- tN -->` 位置编号，`PatchEngine.apply(Document, List<Object>, StyleProfile, boolean)` 仍按位置编号 `pN`/`tN` 解析——二者供**单次调用内自己保证新鲜**的 Java 代码使用，保留原有测试。**禁止**把底层 `render` 出的裸 `pN` 喂给 `CompilerTools.editDocument`（严格入口必拒 `invalid_ref`），也禁止对带 `@` 后缀的锚点走旧入口剥后缀。工具注册路径与 Java 直接调用 `CompilerTools.readDocument`/`editDocument` 都走同一严格契约。
+
+第一期范围预检不变：`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 仍按统一非重叠匹配 + core `Paragraph.validateTextRange` 预检（超链接/图片/域/既有修订按段保守拒绝、`rPrChange`、代理对与批注边界限制），整段批注与普通替换组合规则不变。**但同锚点改文本独占拆批规则更新**：同段多个改文本 op 仍提示拆两次 `edit_document`，且因为第一次正式写入会使旧读取快照失效，**两次写入之间必须重新 `read_document`** 并改用新锚点。
 
 **统一匹配与范围结构预检**：`replace_text`、`tracked.delete`、`tracked.replace`、`tracked.set_style`
 都对同一份段落原文从左到右精确（区分大小写、字面匹配）计算全部**非重叠**区间（每次从命中终点继续查找：`aaa` 找 `aa` 只命中 `[0,2)`，结果 `ba` 而非重叠/越界），再按区间从右向左应用。预检对**每个**区间调用 core `Paragraph.validateTextRange` 只读校验：**含超链接、图片、域、既有 `w:ins`/`w:del` 修订标记的段落按段保守拒绝（即使目标在超链接旁）**，目标带 `w:rPrChange` 或跨越批注锚点边界/非纯文本切片节点也拒绝——都在写入前失败，不会先写前序 op 再报错。整段批注标记（`comment.add` 引入的 `commentRangeStart`/`commentRangeEnd` 与零宽 `commentReference` run）与普通替换可正反序同批组合；`set_style` 与普通替换也可正反序同批，按操作顺序生效（`set_style` 先执行时新文字继承修改后的当前 run 样式）。
@@ -318,39 +372,66 @@ recent[] 的 bold/italic 取证。已知边界：属性摘要只记属性名不�
 
 **footer.set_page_number**：页脚**追加**页码段落（不触碰正文），`format` 支持 `{page}`/`{pages}`
 占位符（PAGE/NUMPAGES 域）。域带**缓存结果** "1"（五 run 形态：begin/instr/separate/result/end）
-——POI/文本抽取器能读到「第 1 页」，Word/WPS 打开时按当前文档重算。同锚点独占规则不适用于
-页脚 op（它不占段落锚点）。
+——POI/文本抽取器能读到「第 1 页」，Word/WPS 打开时按当前文档重算。严格入口**省略 `anchor`**
+（误带非空 `anchor` 报 `invalid_argument`），可不先读就调用、不占段落锚点；但它正式执行成功同样
+属于「写入」，会清除当前句柄旧位置锚点。
 
 **header.set_text（页眉写文本）**：页眉**追加**一个文本段落（不触碰正文），`text` 必填非空，
 支持行内标记（`**粗体**`/`*斜体*`/`` `代码` ``/`<u>下划线</u>`，与 replace_text 同一内容语言）。写默认
 section 的默认页眉（core `ensureHeader`，不存在则创建）；重复调用追加新段、**不替换**
-既有页眉内容（替换语义留 future）。与页脚 op 同型：不占段落锚点、可与正文 op 同批。
+既有页眉内容（替换语义留 future）。与页脚 op 同型：严格入口省略 `anchor`（误带非空 `anchor` 报
+`invalid_argument`）、可与正文 op 同批，但正式成功后同样清除旧位置快照。
 读侧 `read_document` 以 `<!-- 页眉: … -->` 元数据行呈现（页脚行之前，存在且非空才输出）。
 
 **comment.add（批注）**：给锚点段落加**整段范围**批注（core `Paragraph.addComment`），
-`text`/`author` 必传（`author` 是 Word 批注窗格显示的作者名）。批注不改段落文本，不受同锚点
-改文本独占约束（可与 `replace_text` 同批作用于同段）。读侧三处可见：`read_document` 的
-`<!-- 批注 pN #id [作者]: 内容 -->` 元数据行（标题段落同样输出）、view 层段落详情
+`anchor` 为完整段落锚点，`text`/`author` 必传（`author` 是 Word 批注窗格显示的作者名）。批注不改
+段落文本，不受同锚点改文本独占约束（可与 `replace_text` 同批作用于同段；正式写入成功后仍须
+重读再做下一批位置编辑）。读侧三处可见：`read_document` 的
+`<!-- 批注 pN@16位hex #id [作者]: 内容 -->` 元数据行（标题段落同样输出）、view 层段落详情
 `comments` 数组（core `Paragraph.comments()` 映射）与 outline 批注概览。
 
 **comment.reply（批注回复）**：回复一条**既有根批注**（core `Comments.reply`），
 `comment_id`/`text`/`author` 必传——`comment_id` 就是 `read_document` 批注行里的 `#N`
-（容忍模型复制的 `#` 前缀）。回复挂在批注上而不是段落上，因此**不需要 `anchor`**、不占段落
-锚点（与 `footer.set_page_number`/`header.set_text` 同型），可与正文 op 同批；同样不改正文，
-不受同锚点改文本独占约束。preflight（零写入）：`comment_id` 归一化后为空、批注不存在、
-目标是**一条回复**（MVP 只做一级线程，会提示改回它的根批注）都在写入前整体拒绝。
-读侧写读同批：回复行在 `#id` 之后、`[作者]` 之前多一段 `回复#父id`，父行在前、回复行紧随
-（回复锚点紧贴父批注 start）——
+（兼容 `"3"` 和 `"#3"`）。回复挂在批注上而不是段落上，因此**省略 `anchor`**、不占段落
+锚点（误带非空 `anchor` 报 `invalid_argument`；`comment_id` 与 `anchor` 分开校验），
+可与正文 op 同批；同样不改正文，不受同锚点改文本独占约束。
+
+compiler 预检（零写入，`dry_run=true` 与正式一致）在原有「`comment_id` 归一化后为空、批注不存在、
+目标是**一条回复**（只回根批注，会提示根批注 ID）」之外新增两类检查：
+
+1. **父锚点结构校验**：调用 core `Comments.validateReplyTarget`（与 `Comments.reply` 共用定位器）。
+   父条目在 `comments.xml` 不唯一、正文起点/终点/引用缺失或重复、跨段、非同一 `w:p` 直接子节点、
+   顺序颠倒、引用 run 混入文字/图形/嵌套 run 或旧的嵌套层级结构，均以 `invalid_argument` 整批拒绝，
+   消息含 `op[i]`、`#id` 与原因；拒绝路径**零副作用**（不改父属性、不补父 `paraId`、不建部件/关系）。
+2. **同批破坏父位置冲突（与操作顺序无关，整批规划后统一检查）**：
+   - 同批 `delete` 的目标段包含该父批注起点（父 `commentRangeStart` 在该段）→ **两种顺序都拒绝**。
+   - 同批 `table.set_cell` 目标单元格已有首段包含该父批注起点（纯文本或富文本 set_cell）→ **两种顺序都拒绝**。
+   - 冲突消息写明两个操作下标、位置与父批注 ID。
+   - **允许同批**：同根多回复（多个 `comment.reply` 回同一根批注）、与其他段的 `delete`/`table.set_cell`、
+     同一单元格非首段批注的回复（首段不含父起点）、以及父锚点保留且符合第一期范围规则的 `replace_text`
+     普通范围替换（执行时再定位父锚点）。
+
+读侧写读同批：回复行在 `#id` 之后、`[作者]` 之前多一段 `回复#父id`，父行在前、回复行紧随；
+正文里新回复锚点是同段 `w:p` 的**直接子节点兄弟**（子 start 紧跟父 start，子 end 与独立 `w:r`
+引用 run 依次紧跟父引用 run），不再嵌套：
 
 ```markdown
-<!-- 批注 p1 #3 [审查员]: 请核实该预算金额的数据来源。 -->
-<!-- 批注 p1 #4 回复#3 [复核员]: 同意，请补充上季度数据。 -->
+<!-- 批注 p1@7cd41a036b29e50f #3 [审查员]: 请核实该预算金额的数据来源。 -->
+<!-- 批注 p1@7cd41a036b29e50f #4 回复#3 [复核员]: 同意，请补充上季度数据。 -->
 ```
 
-已知边界：多级回复（回复的回复）不支持；表格单元格内段落的批注/回复不在读写通道内；同段
-多条根批注仍按 XML 出现序读取（可能是 LIFO，见 §6.7 记录）。
+边界区分（core Java 与编译器 op 不同）：
+- **编译器 `comment.reply` op**：只允许回复根批注。它按 `comment_id` 查询批注，因此只要已知 `comment_id`，
+  **表格单元格内段落的根批注同样可以回复**（并同样受上述同批 `table.set_cell` 首段冲突限制）。不在 compiler
+  读侧观测通道内的是**单元格内段落的批注元数据行**：`MarkdownView` 只为顶层正文段落输出批注行，单元格批注
+  不会出现在 `read_document` 的 `<!-- 批注 … -->` 注释里，需通过其它只读途径先取得其 `comment_id`。
+  正式回复成功也清除位置快照。
+- **Java core `Comments.reply` / `validateReplyTarget`**：支持正文段落与表格单元格内段落、支持多级回复
+  （回复子批注 `B→A` 等，`parentId`/`paraIdParent` 指向直接父批注）；父锚点损坏的历史文档仍可用
+  `list()`/`get(id)` 容错读取，但对其写回复会被提前拒绝。
+- 同段多条根批注仍按 XML 出现序读取（`addComment` 的 start 插段首，可能是 LIFO）。
 
-**fill_template（模板填充）**：模板 = 当前文档，语法是 mustache 子集（不嵌套）——`{{key}}`
+**fill_template（模板填充）**：模板 = 当前文档（正式填充成功含零命中都会清除位置读取快照，后续位置编辑需重读）。语法是 mustache 子集（不嵌套）——`{{key}}`
 值替换；`{{#key}}…{{/key}}` **整段标记**为条件块（falsy = false/缺失/空列表/空白串时删块，
 标记行恒删）；表格里任一单元格含 `{{#key}}` 的行是**模板行**，`data[key]` 为列表时按元素复制
 （core `Table.copyRowTo` XML 深拷贝——底纹/边框/行属性保留），行内 `{{field}}` 先取元素字段、
@@ -380,6 +461,8 @@ warning（补数据重试即可，不静默清空）。
 toolkit 现在用强类型 ref 表达元素身份：`ParagraphRef`、`RunRef`、`TableRef`、`CellRef`、
 `HeaderFooterRef`、`RevisionRef`。规范化字符串只用于工具 payload、日志和传输；内部由
 `ElementRefs.parse(...)` 统一解析，不把位置索引当身份。
+
+> **与 compiler 完整锚点的区别**：`CompilerTools` 的 `pN@<16hex>`/`tN@<16hex>` 是「本次读取签发、按预批次位置 + `raw()` 对象身份核对、写入后即失效」的短期读取快照锚点（见 §4 `CompilerTools`），不是可跨写入漂移的长期 ref；底层 `MarkdownView.render`/`PatchEngine.apply` 的 `pN`/`tN` 又是单次调用内的位置编号。三者适用边界不同，不要混用。
 
 - **SESSION**：只在当前 `sessionGeneration` 内有效。close/reopen 后解析旧 ref 返回
   `generation_mismatch`。

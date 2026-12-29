@@ -2,13 +2,28 @@ package io.github.nondirectional.docx.demo;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.non.chain.provider.VLLM;
 import com.non.chain.tool.Tool;
 import com.non.chain.tool.ToolRegistry;
+import io.github.nondirectional.docx.core.Docx;
+import io.github.nondirectional.docx.core.api.Document;
+import io.github.nondirectional.docx.core.api.text.Paragraph;
+import io.github.nondirectional.docx.toolkit.CompilerTools;
 import io.github.nondirectional.docx.toolkit.DocxToolkit;
+import io.github.nondirectional.docx.toolkit.ref.ReferenceContext;
+import io.github.nondirectional.docx.toolkit.result.ToolResultCode;
+import io.github.nondirectional.docx.toolkit.result.ToolResultParser;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
@@ -126,6 +141,96 @@ class SurfaceSwitchTest {
         AgentBridge.skillRegistryFor(AgentBridge.SURFACE_COMPILER).skillNames().isEmpty(),
         "compiler 面不得注入 full 面 Skill（教的是不存在的工具）");
     assertEquals(6, AgentBridge.skillRegistryFor(AgentBridge.SURFACE_FULL).skillNames().size());
+  }
+
+  @Test
+  void compilerPromptTeachesFullAnchorsAndReloadLifecycle() {
+    String compiler = AgentBridge.systemPromptFor(AgentBridge.SURFACE_COMPILER);
+    assertTrue(compiler.contains("pN@16位"), "compiler prompt 应说明完整锚点格式: " + compiler);
+    assertTrue(compiler.contains("dry_run=true"), "应教先预演: " + compiler);
+    assertTrue(compiler.contains("dry_run=false"), "应教预演后正式执行: " + compiler);
+    assertTrue(compiler.contains("重新 read_document"), "应教正式写入后重新读取: " + compiler);
+    assertTrue(compiler.contains("max_chars"), "截断时应教调大 max_chars: " + compiler);
+    assertTrue(compiler.contains("invalid_ref"), "应提裸/伪造锚点错误码: " + compiler);
+    assertTrue(compiler.contains("stale_ref"), "应提旧锚点错误码: " + compiler);
+    assertTrue(compiler.contains("省略 anchor"), "应教无位置操作省略 anchor: " + compiler);
+    assertFalse(compiler.contains("<!-- pN -->"), "不应再教裸 <!-- pN --> 标记");
+    assertFalse(compiler.contains("pN/tN 短 ID"), "不应再教 pN/tN 短 ID");
+    assertFalse(compiler.contains("锚点用短 ID"), "不应再教锚点用短 ID");
+  }
+
+  private static final ObjectMapper MAPPER = new ObjectMapper();
+
+  private static String paragraphAnchorFor(String readRaw, String textFragment) throws Exception {
+    ToolResultParser.Snapshot parsed = ToolResultParser.parse(readRaw);
+    assertNotNull(parsed);
+    assertTrue(parsed.success());
+    JsonNode data = MAPPER.readTree(parsed.dataText());
+    String markdown = data.get("markdown").asText();
+    for (String line : markdown.split("\\n")) {
+      if (line.contains(textFragment)) {
+        Matcher m = Pattern.compile("p\\d+@[0-9a-f]{16}").matcher(line);
+        if (m.find()) {
+          return m.group();
+        }
+      }
+    }
+    throw new AssertionError("未在真实 read_document 中找到「" + textFragment + "」的完整锚点: " + markdown);
+  }
+
+  @Test
+  void slimWriteResultKeepsStaleFailureItemNoWriteAndRecovery() throws Exception {
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("甲");
+      doc.addParagraph("乙");
+      Map<String, Document> sessions = new HashMap<>();
+      sessions.put("doc-1", doc);
+      CompilerTools api =
+          new CompilerTools(
+              sessions,
+              new AtomicInteger(),
+              new ReferenceContext(),
+              new HashMap<>(Map.of("doc-1", 1L)),
+              new DocxToolkit().qualityCheck);
+
+      String staleAnchor = paragraphAnchorFor(api.readDocument("doc-1", null), "乙");
+      ToolResultParser.Snapshot insertResult =
+          ToolResultParser.parse(
+              api.editDocument(
+                  "doc-1",
+                  List.of(Map.of("op", "insert", "position", "start", "block", "丙")),
+                  false,
+                  null,
+                  1));
+      assertTrue(insertResult.success(), "文首插丙应成功");
+
+      String staleRaw =
+          api.editDocument(
+              "doc-1", List.of(Map.of("op", "delete", "anchor", staleAnchor)), false, null, 1);
+      ToolResultParser.Snapshot staleParsed = ToolResultParser.parse(staleRaw);
+      assertFalse(staleParsed.success(), "旧读取锚点复用必须拒绝: " + staleRaw);
+      assertEquals(ToolResultCode.STALE_REF, staleParsed.code());
+
+      String slim = AgentBridge.slimWriteResult("edit_document", staleRaw);
+      assertTrue(slim.startsWith("✗ edit_document"), "精简后保留失败标识: " + slim);
+      assertTrue(slim.contains("op[0]") || slim.contains(staleAnchor), "精简后保留失败项: " + slim);
+      assertTrue(slim.contains("未被修改"), "预检拒绝须承诺未修改: " + slim);
+      assertTrue(slim.contains("read_document"), "精简后保留重读恢复办法: " + slim);
+      assertEquals(
+          List.of("丙", "甲", "乙"),
+          doc.paragraphs().stream().map(Paragraph::text).collect(Collectors.toList()));
+
+      // 裸 p1 属于 invalid_ref，经精简后仍须说明原因与恢复方式
+      String bareRaw =
+          api.editDocument(
+              "doc-1", List.of(Map.of("op", "delete", "anchor", "p1")), false, null, 1);
+      ToolResultParser.Snapshot bareParsed = ToolResultParser.parse(bareRaw);
+      assertFalse(bareParsed.success());
+      assertEquals(ToolResultCode.INVALID_REF, bareParsed.code());
+      String bareSlim = AgentBridge.slimWriteResult("edit_document", bareRaw);
+      assertTrue(bareSlim.startsWith("✗ edit_document"), bareSlim);
+      assertTrue(bareSlim.contains("未被修改") && bareSlim.contains("read_document"), bareSlim);
+    }
   }
 
   @Test

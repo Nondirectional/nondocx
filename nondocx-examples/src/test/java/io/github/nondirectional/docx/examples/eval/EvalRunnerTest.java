@@ -22,6 +22,18 @@ class EvalRunnerTest {
   }
 
   @Test
+  void compilerPromptTeachesFullAnchorsAndReadWriteReloadFlow() throws Exception {
+    java.lang.reflect.Field field = EvalRunner.class.getDeclaredField("COMPILER_SYSTEM_PROMPT");
+    field.setAccessible(true);
+    String prompt = (String) field.get(null);
+
+    assertThat(prompt).contains("pN@16位").contains("dry_run=true").contains("dry_run=false");
+    assertThat(prompt).contains("重新 read_document").contains("max_chars").contains("省略 anchor");
+    assertThat(prompt).contains("stale_ref").contains("invalid_ref");
+    assertThat(prompt).doesNotContain("<!-- pN -->").doesNotContain("pN/tN 短 ID");
+  }
+
+  @Test
   void currentDocumentToolReturnsParsedDocId() {
     EvalRunner.CurrentDocumentTool tool = new EvalRunner.CurrentDocumentTool("doc-1");
 

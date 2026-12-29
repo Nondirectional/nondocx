@@ -17,6 +17,7 @@ import io.github.nondirectional.docx.toolkit.compiler.PatchEngine;
 import io.github.nondirectional.docx.toolkit.compiler.RenderPreview;
 import io.github.nondirectional.docx.toolkit.compiler.StyleProfile;
 import io.github.nondirectional.docx.toolkit.compiler.TemplateFiller;
+import io.github.nondirectional.docx.toolkit.ref.ReadSnapshot;
 import io.github.nondirectional.docx.toolkit.result.ToolResult;
 import io.github.nondirectional.docx.toolkit.result.ToolResultCode;
 import io.github.nondirectional.docx.toolkit.result.ToolResultRenderer;
@@ -32,8 +33,10 @@ import java.util.Map;
  *
  * <p><b>它解决什么问题。</b> 既有工具面把「写文档」拆成几十个细粒度 API 调用，新建一份 文档要 10+ 次 insert/update；本组把「整篇文档的表达」收敛为一次
  * Markdown 提交—— {@code create_document(markdown, style_profile)} 解析、套用样式 profile、经 nondocx-core 编译成
- * docx，排版脏活（CJK 双字体槽、行距换算、首行缩进、表头底纹、 WPS 安全列宽）全部由编译器兜底。读侧 {@code read_document} 返回带短 ID 的 Markdown
- * 视图，与写侧同构（读到什么格式，就能照着写什么格式）。
+ * docx，排版脏活（CJK 双字体槽、行距换算、首行缩进、表头底纹、 WPS 安全列宽）全部由编译器兜底。读侧 {@code read_document} 返回带 读取标识完整锚点（{@code
+ * pN@viewId}/{@code tN@viewId}）的 Markdown 视图，与写侧同构（注释锚点被解析器剥离，不产生脏块）；工具层 {@code edit_document}
+ * 只接受本句柄最近一次读取完整展示的对象身份锚点，正式写入后须重读。底层单次调用位置编号入口仍保留在 {@code MarkdownView.render} 与 {@code
+ * PatchEngine.apply}。
  *
  * <p><b>会话语义。</b> {@code create_document} 用编译产物<b>替换</b> {@code doc_id} 会话
  * 句柄背后的文档：句柄不变、generation+1、旧元素引用失效——与 {@code SessionTools.reopen} 同一条换血路径（{@code
@@ -148,7 +151,9 @@ public final class CompilerTools extends ToolkitToolContext {
   }
 
   /**
-   * 读取整份文档的 Markdown 视图（带短 ID）。
+   * 读取整份文档的严格 Markdown 视图（锚点带本次读取标识 pN@viewId / tN@viewId）。
+   *
+   * <p>每次成功读取生成新 {@link ReadSnapshot} 并替换该 docId 的旧快照；先完整渲染出响应字符串， 最后一步才发布快照，响应生成失败不会触碰旧快照。
    *
    * @param docId 文档句柄
    * @param maxChars 输出上限（默认 6000，超过按行截断）
@@ -158,8 +163,10 @@ public final class CompilerTools extends ToolkitToolContext {
       name = "read_document",
       description =
           "读取整份文档的紧凑 Markdown 视图：标题层级、粗斜体、列表、表格全保留，"
-              + "每个段落/表格带 <!-- pN --> / <!-- tN --> 短 ID。"
-              + "批注以整行元数据注释紧跟被评段落：<!-- 批注 pN #id [作者]: 内容 -->，"
+              + "每个段落/表格尾带完整锚点注释 <!-- pN@16位小写hex --> / <!-- tN@16位小写hex -->（如 <!-- p1@7cd41a036b29e50f -->）。"
+              + "每次读取生成新标识并替换本句柄旧位置锚点：edit_document 只能复制本句柄最近一次完整展示的 token（含 @ 与 16 位标识），"
+              + "裸 p1/t0 或旧读锚点会被拒绝；若 truncated=true（已截断，请调大 max_chars 重读），未完整展示的编号不可编辑。"
+              + "批注以整行元数据注释紧跟被评段落：<!-- 批注 pN@… #id [作者]: 内容 -->，"
               + "回复批注额外带「回复#父id」——#id 就是 edit_document 的 comment.reply 用的 comment_id。"
               + "了解整篇文档结构/内容时优先用它，不要逐段 read_paragraph。")
   @ToolCapability(
@@ -176,8 +183,16 @@ public final class CompilerTools extends ToolkitToolContext {
     if (doc == null) {
       return renderDocNotFound(docId);
     }
-    MarkdownView.Rendered rendered =
-        MarkdownView.render(doc, maxChars == null ? MarkdownView.DEFAULT_MAX_CHARS : maxChars);
+    int max = maxChars == null ? MarkdownView.DEFAULT_MAX_CHARS : maxChars;
+    long generation = generations.getOrDefault(docId, 1L);
+    ReadSnapshot previous = references.readSnapshot(docId);
+    MarkdownView.Rendered rendered = MarkdownView.renderForEdit(doc, max, docId, generation);
+    // 每次读取换新标识，至少排除与当前值相同的结果（64 位随机碰撞时重生成）。
+    while (previous != null
+        && rendered.snapshot() != null
+        && previous.viewId().equals(rendered.snapshot().viewId())) {
+      rendered = MarkdownView.renderForEdit(doc, max, docId, generation);
+    }
     Map<String, Object> data = new LinkedHashMap<>();
     data.put("docId", docId);
     data.put("markdown", rendered.markdown());
@@ -189,9 +204,12 @@ public final class CompilerTools extends ToolkitToolContext {
             + rendered.paragraphs()
             + "，表格 "
             + rendered.tables()
-            + (rendered.truncated() ? "，已截断" : "")
+            + (rendered.truncated() ? "，已截断，请调大 max_chars 重读" : "")
             + "）";
-    return ToolResultRenderer.render(ToolResult.ok(data, message));
+    String out = ToolResultRenderer.render(ToolResult.ok(data, message));
+    // 响应串完整构造成功后才发布快照；即使截断到没有任何锚点也替换旧快照。
+    references.publishReadSnapshot(rendered.snapshot());
+    return out;
   }
 
   /**
@@ -243,10 +261,10 @@ public final class CompilerTools extends ToolkitToolContext {
   }
 
   /**
-   * 对既有文档应用一批原子编辑（patch）。
+   * 对既有文档应用一批原子编辑（patch），位置锚点用本句柄最近一次 {@code read_document} 的完整 token。
    *
    * @param docId 文档句柄
-   * @param ops op 数组，每个 op 至少含 {@code op} 字段；锚点用 {@code read_document} 的短 ID
+   * @param ops op 数组，每个 op 至少含 {@code op} 字段；位置锚点用 {@code pN@viewId}/{@code tN@viewId} 完整 token
    * @param dryRun 只返回计划不写入
    * @param styleProfile set_style 套用的样式 profile
    * @param expectedGeneration 调用方持有的 generation（不匹配则拒绝）
@@ -255,46 +273,53 @@ public final class CompilerTools extends ToolkitToolContext {
   @ToolDef(
       name = "edit_document",
       description =
-          "对当前文档应用一批原子编辑 ops。锚点是 read_document 输出的短 ID（pN=段落，tN=表格）。"
-              + "op 类型：insert（position=before/after/start/end + block=Markdown 块，含表格时仅 end）、"
+          "对当前文档应用一批原子编辑 ops。位置 anchor 只能复制本句柄最近一次 read_document 完整展示的完整锚点 token，"
+              + "语法 [pt](0|[1-9][0-9]*)@[0-9a-f]{16}（如 p1@7cd41a036b29e50f，p 为段落、t 为表格，@ 后是本次读取标识）。"
+              + "裸 p1/t0、前导零或格式错、当前标识但未展示/被截断编号报 invalid_ref；旧读、跨句柄、正式写入后未重读或目标对象已变报 stale_ref；"
+              + "段传表锚点或表传段锚点报 ref_type_mismatch；缺必填 anchor、参数错误、读时坐标越界、无位置误带非空 anchor 或业务预检失败报 invalid_argument；"
+              + "句柄不存在 document_closed 与 expected_generation 不符 generation_mismatch 优先于锚点检查。"
+              + "无位置操作可省略 anchor：insert 的 position=start/end（省略 position 默认 end）、footer.set_page_number、"
+              + "header.set_text、comment.reply（用 comment_id 不用 anchor），误带非空 anchor 会被 invalid_argument 拒绝。"
+              + "正式写入（含无位置写入）后旧锚点全部失效，须重新 read_document 选新锚点；dry_run=true 预演通过后直接以同一 ops 设 dry_run=false 执行，"
+              + "两次调用之间不要重新 read_document。"
+              + "op 类型（14 种）：insert（position=before/after/start/end + block=Markdown 块，含表格时仅 end）、"
               + "replace_text（anchor+find+text，段落内精确子串；同段全部非重叠命中从左到右匹配后统一替换，重复文本会全部替换；"
-              + "text 支持行内标记 **粗体**/*斜体*/`代码`/<u>下划线</u>，如把「结论」换成加粗：text=**结论：通过**；"
-              + "跨 run 保留前后缀与字符属性，不再整段重建）、delete（anchor 段落）、"
-              + "set_style（anchor + style=body/heading 或 align/line_spacing/bold/italic，"
-              + "bold/italic 是整段字符格式）、"
+              + "text 支持行内标记 **粗体**/*斜体*/`代码`/<u>下划线</u>，如把「结论」换成加粗：text=**结论：通过**；跨 run 保留前后缀与字符属性）、"
+              + "delete（anchor 段落）、set_style（anchor + style=body/heading 或 align/line_spacing/bold/italic）、"
               + "table.set_cell（anchor+row+col+text）、table.add_row（anchor+cells）、"
-              + "tracked.insert/tracked.delete/tracked.replace（修订模式，anchor+find/text+author 必传，"
-              + "insert/replace 的 text 同样支持 **粗体**/*斜体*/`代码`/<u>下划线</u> 行内标记，"
-              + "修订可被 Word 审阅 accept/reject）、"
-              + "tracked.set_style（以修订方式变更既有文字格式，anchor+find+bold/italic+author 必传，"
-              + "bold/italic 至少给一个：true 设置 / false 取消，只对 find 命中的文字提交格式修订，"
-              + "不改文本内容）、"
-              + "footer.set_page_number（页脚页码，format 含 {page}/{pages} 占位符，默认「第 {page} 页」，不占 anchor）、"
-              + "header.set_text（页眉写文本，text 必填、支持 **粗体**/*斜体*/`代码`/<u>下划线</u> 行内标记，向页眉追加一段，不占 anchor）、"
-              + "comment.add（批注，anchor+text+author 必传，给整段加范围批注，不改正文）、"
-              + "comment.reply（回复批注，comment_id+text+author 必传：comment_id 取 read_document 批注行的 #N，"
-              + "只允许回复根批注、不占 anchor、不改正文）。"
-              + "先校验全部 op 再写入：任一 op 非法或段落含超链接/图片/域/既有修订、目标带 rPrChange 导致无法安全切片则整体拒绝、零改动（预演与正式一致）。"
-              + "每个段落锚点一批里至多一个改文本 op（tracked.*/replace_text），要改多处请拆两次调用。"
-              + "多步编辑优先用它一次表达，不要逐段调用。dry_run=true 只返回计划。"
-              + "结果自带质量检查反馈（qualityIssues，提示性，除非用户要求排版规范无需处理）。")
+              + "tracked.insert/tracked.delete/tracked.replace（修订模式，anchor+find/text+author 必传，text 支持行内标记）、"
+              + "tracked.set_style（anchor+find+bold/italic+author 必传，bold/italic 至少给一个，不改文本只提交通属性修订）、"
+              + "footer.set_page_number（format 含 {page}/{pages} 占位符）、header.set_text（text 支持行内标记，追加页眉段）、"
+              + "comment.add（anchor+text+author 给整段加批注，不改文本不占独占）、"
+              + "comment.reply（comment_id+text+author，comment_id 取 read_document 批注行的 #N，编译器只回根批注、不占 anchor；"
+              + "预检会校验父批注起点/终点/引用唯一且同段层级完好，父锚点缺失/重复/嵌套/跨段等结构损坏报 invalid_argument，通过后才在执行期回复）。"
+              + "同批 comment.reply 与 delete（被删段含该父批注起点）或 table.set_cell（目标单元格首段含该父批注起点，纯文本与富文本同规则）"
+              + "不论先后顺序都判冲突整批报 invalid_argument，须拆两次调用且中间重新 read_document。"
+              + "先校验全部 op 再写入：任一 op 非法或段落含超链接/图片/域/既有修订、目标带 rPrChange 无法安全切片则整批拒绝、零改动（预演与正式一致）。"
+              + "每个段落锚点一批里至多一个改文本 op（tracked.*/replace_text），要改多处请拆两次调用且拆批之间必须重新 read_document。"
+              + "dry_run=true 只返回 planned。结果自带质量检查反馈（qualityIssues，提示性，除非用户要求排版规范无需处理）。")
   @ToolCapability(
       operation = CapabilityOperation.UPDATE,
       element = "document",
-      level = CapabilityLevel.EXPERIMENTAL)
+      level = CapabilityLevel.EXPERIMENTAL,
+      examples = {
+        "{\"doc_id\":\"doc-1\",\"dry_run\":true,\"ops\":[{\"op\":\"replace_text\",\"anchor\":\"p1@7cd41a036b29e50f\",\"find\":\"一百万元\",\"text\":\"两百万元\"}]}",
+        "{\"doc_id\":\"doc-1\",\"ops\":[{\"op\":\"table.set_cell\",\"anchor\":\"t0@7cd41a036b29e50f\",\"row\":1,\"col\":1,\"text\":\"120\"},{\"op\":\"footer.set_page_number\"}]}",
+        "{\"doc_id\":\"doc-1\",\"ops\":[{\"op\":\"comment.reply\",\"comment_id\":\"3\",\"text\":\"同意，请补充依据。\",\"author\":\"复核员\"},{\"op\":\"insert\",\"position\":\"end\",\"block\":\"补充说明\"}]}"
+      })
   public String editDocument(
       @ToolParam(name = "doc_id", description = "文档句柄") @ParamCapability(type = ParamType.STRING)
           String docId,
       @ToolParam(
               name = "ops",
               description =
-                  "op 对象数组，如 [{\"op\":\"insert\",\"anchor\":\"p3\",\"position\":\"after\","
-                      + "\"block\":\"# 小节 {align=center}\"}, {\"op\":\"table.set_cell\",\"anchor\":\"t0\","
+                  "op 对象数组，如 [{\"op\":\"insert\",\"anchor\":\"p3@7cd41a036b29e50f\",\"position\":\"after\","
+                      + "\"block\":\"# 小节 {align=center}\"}, {\"op\":\"table.set_cell\",\"anchor\":\"t0@7cd41a036b29e50f\","
                       + "\"row\":1,\"col\":2,\"text\":\"完成\"}, {\"op\":\"tracked.replace\","
-                      + "\"anchor\":\"p1\",\"find\":\"一百万元\",\"text\":\"两百万元\",\"author\":\"审查员\"}, "
-                      + "{\"op\":\"tracked.set_style\",\"anchor\":\"p1\",\"find\":\"逾期率\","
+                      + "\"anchor\":\"p1@7cd41a036b29e50f\",\"find\":\"一百万元\",\"text\":\"两百万元\",\"author\":\"审查员\"}, "
+                      + "{\"op\":\"tracked.set_style\",\"anchor\":\"p2@7cd41a036b29e50f\",\"find\":\"逾期率\","
                       + "\"bold\":true,\"author\":\"审查员\"}, "
-                      + "{\"op\":\"comment.add\",\"anchor\":\"p1\",\"text\":\"金额需复核\","
+                      + "{\"op\":\"comment.add\",\"anchor\":\"p1@7cd41a036b29e50f\",\"text\":\"金额需复核\","
                       + "\"author\":\"审查员\"}, "
                       + "{\"op\":\"comment.reply\",\"comment_id\":\"3\",\"text\":\"同意，请补充上季度数据。\","
                       + "\"author\":\"复核员\"}, {\"op\":\"footer.set_page_number\"}, "
@@ -355,7 +380,13 @@ public final class CompilerTools extends ToolkitToolContext {
     }
     try {
       PatchEngine.PatchResult result =
-          PatchEngine.apply(doc, coerceList(ops), profile, Boolean.TRUE.equals(dryRun));
+          PatchEngine.applyFromRead(
+              doc,
+              coerceList(ops),
+              profile,
+              Boolean.TRUE.equals(dryRun),
+              references.readSnapshot(docId),
+              generations.getOrDefault(docId, 1L));
       Map<String, Object> data = new LinkedHashMap<>();
       data.put("docId", docId);
       data.put("generation", generations.getOrDefault(docId, 1L));
@@ -366,6 +397,8 @@ public final class CompilerTools extends ToolkitToolContext {
         String message = "dry-run 通过：将应用 " + result.applied() + " 个 op（未写入）";
         return ToolResultRenderer.render(ToolResult.ok(data, message));
       }
+      // 正式写入成功（含无位置 op）后旧读取快照立即失效；先清快照再做质检与回执构造。
+      references.clearReadSnapshot(docId);
       data.put("applied", result.applied());
       data.put("changed", result.changed());
       data.put("warnings", result.warnings());
@@ -379,9 +412,15 @@ public final class CompilerTools extends ToolkitToolContext {
               + qualityPostCondition(data, doc);
       return ToolResultRenderer.render(ToolResult.ok(data, message));
     } catch (PatchEngine.PatchException e) {
-      // preflight 失败 = 零写入，明确告知
-      return renderInvalidArgument(e.getMessage() + "（已拒绝，文档未被修改）");
+      // preflight 失败 = 零写入且保留快照（拒绝不消耗本次读取），回执携带结构化 code 与重读恢复办法。
+      String msg = e.getMessage() == null ? "patch 预检未通过" : e.getMessage();
+      if (!msg.contains("文档未被修改")) {
+        msg = msg + "（已拒绝，文档未被修改）";
+      }
+      return ToolResultRenderer.render(ToolResult.fail(e.code(), msg));
     } catch (RuntimeException e) {
+      // 执行期意外异常可能已部分写入：清除快照且绝不声称未修改。
+      references.clearReadSnapshot(docId);
       return ToolResultRenderer.render(
           ToolResult.fail(
               ToolResultCode.INVALID_ARGUMENT,
@@ -439,6 +478,8 @@ public final class CompilerTools extends ToolkitToolContext {
     }
     try {
       TemplateFiller.FillResult result = TemplateFiller.fill(doc, data);
+      // 模板填充成功（含零命中）均视为文档被原地处理，旧读取快照失效。
+      references.clearReadSnapshot(docId);
       Map<String, Object> out = new LinkedHashMap<>();
       out.put("docId", docId);
       out.put("generation", generations.getOrDefault(docId, 1L));
@@ -460,6 +501,7 @@ public final class CompilerTools extends ToolkitToolContext {
               + qualityPostCondition(out, doc);
       return ToolResultRenderer.render(ToolResult.ok(out, message));
     } catch (RuntimeException e) {
+      references.clearReadSnapshot(docId);
       return ToolResultRenderer.render(
           ToolResult.fail(
               ToolResultCode.INVALID_ARGUMENT,

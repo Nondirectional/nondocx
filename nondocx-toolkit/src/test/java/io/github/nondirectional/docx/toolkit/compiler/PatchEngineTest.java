@@ -15,6 +15,8 @@ import io.github.nondirectional.docx.toolkit.compiler.PatchEngine.PatchException
 import io.github.nondirectional.docx.toolkit.compiler.PatchEngine.PatchResult;
 import io.github.nondirectional.docx.toolkit.ref.DocumentRef;
 import io.github.nondirectional.docx.toolkit.ref.ElementResolver;
+import io.github.nondirectional.docx.toolkit.ref.ReadSnapshot;
+import io.github.nondirectional.docx.toolkit.result.ToolResultCode;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
@@ -2852,6 +2854,1036 @@ class PatchEngineTest {
         assertThat(poi.getParagraphArray(0).getText()).isEqualTo("乙乙");
       }
     }
+  }
+
+  // ==================== applyFromRead 严格快照入口（A3） ====================
+
+  @Test
+  void legacyApplyKeepsPositionalShortIdsAndDoesNotStripViewIdSuffix() {
+    try (Document doc = sample()) {
+      PatchResult result =
+          PatchEngine.apply(
+              doc,
+              ops(op("op", "replace_text", "anchor", "p0", "find", "第一", "text", "首要")),
+              REPORT_CN,
+              false);
+      assertThat(result.changed()).containsExactly("p0");
+      assertThat(doc.paragraph(0).text()).isEqualTo("首要段");
+      // 带 viewId 的值交给旧入口不会被剥后缀兜底
+      assertPatchCode(
+          ToolResultCode.INVALID_ARGUMENT,
+          () ->
+              PatchEngine.apply(
+                  doc,
+                  ops(
+                      op(
+                          "op", "delete",
+                          "anchor", "p0@7cd41a036b29e50f")),
+                  REPORT_CN,
+                  false));
+    }
+  }
+
+  @Test
+  void strictApplyFromReadNullSnapshotAndErrorCodeMatrix() {
+    try (Document doc = sample()) {
+      var table = doc.addTable();
+      table.addRow().addCell().text("格");
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String viewId = rs.viewId();
+
+      // null snapshot 严格入口传合法格式 token 也返回 STALE_REF，绝不回退 pN 位置模式
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  List.of(Map.of("op", "delete", "anchor", "p1@7cd41a036b29e50f")),
+                  REPORT_CN,
+                  false,
+                  null,
+                  1L));
+      assertThat(doc.paragraphs()).hasSize(2);
+
+      // 缺必填 anchor → INVALID_ARGUMENT
+      assertPatchCode(
+          ToolResultCode.INVALID_ARGUMENT,
+          () -> PatchEngine.applyFromRead(doc, ops(op("op", "delete")), REPORT_CN, false, rs, 1L));
+      // 裸值、前导零、大写 hex、杂串 → INVALID_REF
+      for (String bad :
+          new String[] {"p1", "t0", "p01@" + viewId, "{{SECRET_nvgb6wrp}}", "p1@xyz"}) {
+        assertPatchCode(
+            ToolResultCode.INVALID_REF,
+            () ->
+                PatchEngine.applyFromRead(
+                    doc, ops(op("op", "delete", "anchor", bad)), REPORT_CN, false, rs, 1L));
+      }
+      // 类型错（即使段/表操作收到对方前缀且格式正确）→ REF_TYPE_MISMATCH（早于快照成员检查）
+      String tableToken = "t0@" + viewId;
+      assertPatchCode(
+          ToolResultCode.REF_TYPE_MISMATCH,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc, ops(op("op", "delete", "anchor", tableToken)), REPORT_CN, false, rs, 1L));
+      assertPatchCode(
+          ToolResultCode.REF_TYPE_MISMATCH,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  ops(
+                      op(
+                          "op",
+                          "table.set_cell",
+                          "anchor",
+                          "p0@" + viewId,
+                          "row",
+                          0,
+                          "col",
+                          0,
+                          "text",
+                          "x")),
+                  REPORT_CN,
+                  false,
+                  rs,
+                  1L));
+      // 当前 viewId 但未展示/伪造编号 → INVALID_REF
+      assertPatchCode(
+          ToolResultCode.INVALID_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  ops(op("op", "delete", "anchor", "p99@" + viewId)),
+                  REPORT_CN,
+                  false,
+                  rs,
+                  1L));
+      // 代次不匹配 / viewId 不同（旧读）/ 跨文档快照 → STALE_REF
+      String p0Token = "p0@" + viewId;
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc, ops(op("op", "delete", "anchor", p0Token)), REPORT_CN, false, rs, 2L));
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  ops(op("op", "delete", "anchor", "p0@0000000000000000")),
+                  REPORT_CN,
+                  false,
+                  rs,
+                  1L));
+      try (Document other = Docx.create()) {
+        other.addParagraph("另一文档");
+        ReadSnapshot otherSnap = MarkdownView.renderForEdit(other, 0, "doc-2", 1L).snapshot();
+        assertPatchCode(
+            ToolResultCode.STALE_REF,
+            () ->
+                PatchEngine.applyFromRead(
+                    doc,
+                    ops(op("op", "delete", "anchor", p0Token)),
+                    REPORT_CN,
+                    false,
+                    otherSnap,
+                    1L));
+      }
+      // 未知操作 → INVALID_ARGUMENT
+      assertPatchCode(
+          ToolResultCode.INVALID_ARGUMENT,
+          () -> PatchEngine.applyFromRead(doc, ops(op("op", "rename")), REPORT_CN, false, rs, 1L));
+    }
+  }
+
+  @Test
+  void strictTableSetCellCoordinateIdentityAndProjectionMatrix() {
+    try (Document doc = Docx.create()) {
+      var table = doc.addTable();
+      var r0 = table.addRow();
+      r0.addCell().text("h0");
+      r0.addCell().text("h1");
+      var r1 = table.addRow();
+      r1.addCell().text("a0");
+      r1.addCell().text("a1");
+      r1.addCell().text("extra");
+      var r2 = table.addRow();
+      r2.addCell().text("b0");
+
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String tToken = "t0@" + rs.viewId();
+
+      // 读时行列越界 → INVALID_ARGUMENT
+      for (int[] pos : new int[][] {{-1, 0}, {0, -1}, {3, 0}, {0, 2}, {2, 1}, {5, 0}}) {
+        assertPatchCode(
+            ToolResultCode.INVALID_ARGUMENT,
+            () ->
+                PatchEngine.applyFromRead(
+                    doc,
+                    ops(
+                        op(
+                            "op",
+                            "table.set_cell",
+                            "anchor",
+                            tToken,
+                            "row",
+                            pos[0],
+                            "col",
+                            pos[1],
+                            "text",
+                            "改")),
+                    REPORT_CN,
+                    false,
+                    rs,
+                    1L));
+      }
+      // 未投影额外列 (row=1, col=2)：真实格存在但读时未展示 → INVALID_ARGUMENT，内容不变
+      assertPatchCode(
+          ToolResultCode.INVALID_ARGUMENT,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  ops(
+                      op(
+                          "op",
+                          "table.set_cell",
+                          "anchor",
+                          tToken,
+                          "row",
+                          1,
+                          "col",
+                          2,
+                          "text",
+                          "改")),
+                  REPORT_CN,
+                  false,
+                  rs,
+                  1L));
+      assertThat(table.row(1).cell(2).text()).isEqualTo("extra");
+
+      // 读后删除中间行导致旧坐标 (1,0) 被另一格占用 → STALE_REF 零写入
+      table.removeRow(1);
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  ops(
+                      op(
+                          "op",
+                          "table.set_cell",
+                          "anchor",
+                          tToken,
+                          "row",
+                          1,
+                          "col",
+                          0,
+                          "text",
+                          "误改")),
+                  REPORT_CN,
+                  false,
+                  rs,
+                  1L));
+      assertThat(table.row(1).cell(0).text()).isEqualTo("b0");
+
+      // 新读后删首行使原格消失 → STALE_REF；正常 set_cell 与 add_row 同批可用
+      ReadSnapshot rs2 = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String t2 = "t0@" + rs2.viewId();
+      table.removeRow(0);
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  ops(op("op", "table.set_cell", "anchor", t2, "row", 0, "col", 0, "text", "误改")),
+                  REPORT_CN,
+                  false,
+                  rs2,
+                  1L));
+
+      // 新读当前剩余表结构后，正常 set_cell 与 add_row 同批可用
+      ReadSnapshot rs3 = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String t3 = "t0@" + rs3.viewId();
+      PatchResult ok =
+          PatchEngine.applyFromRead(
+              doc,
+              List.of(
+                  Map.of("op", "table.set_cell", "anchor", t3, "row", 0, "col", 0, "text", "首格新值"),
+                  Map.of("op", "table.add_row", "anchor", t3, "cells", List.of("新1"))),
+              REPORT_CN,
+              false,
+              rs3,
+              1L);
+      assertThat(ok.changed()).containsExactly(t3, t3);
+      assertThat(table.row(0).cell(0).text()).isEqualTo("首格新值");
+      assertThat(table.rows()).hasSize(2);
+    }
+  }
+
+  @Test
+  void strictParagraphIdentityOutOfBandShiftReplaceAndBatchOriginalTargets() {
+    // 调用前在文首插段导致原 p1 位移、位置被另一段占用 → STALE_REF
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("甲");
+      doc.addParagraph("乙");
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String p1Token = "p1@" + rs.viewId();
+      doc.insertParagraph(0).addRun("丙");
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc, ops(op("op", "delete", "anchor", p1Token)), REPORT_CN, false, rs, 1L));
+      assertThat(doc.paragraphs()).extracting(Paragraph::text).containsExactly("丙", "甲", "乙");
+    }
+
+    // 删除原段落再在原位置插同文字新段落（raw() 不同）→ 仍 STALE_REF，证明按身份而非文本比对
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("甲");
+      doc.addParagraph("乙");
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String p1Token = "p1@" + rs.viewId();
+      doc.removeParagraph(1);
+      doc.insertParagraph(1).addRun("乙");
+      assertPatchCode(
+          ToolResultCode.STALE_REF,
+          () ->
+              PatchEngine.applyFromRead(
+                  doc, ops(op("op", "delete", "anchor", p1Token)), REPORT_CN, false, rs, 1L));
+      assertThat(doc.paragraphs()).extracting(Paragraph::text).containsExactly("甲", "乙");
+    }
+
+    // 同批先文首插丙、再改原乙、再删原甲：批内继续按批前活对象定位；List.of/Map.of 不被修改且可预演后执行
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("甲");
+      doc.addParagraph("乙");
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String a0 = "p0@" + rs.viewId();
+      String a1 = "p1@" + rs.viewId();
+      Map<String, Object> op0 = Map.of("op", "insert", "position", "start", "block", "丙");
+      Map<String, Object> op1 =
+          Map.of("op", "replace_text", "anchor", " " + a1 + " ", "find", "乙", "text", "乙改");
+      Map<String, Object> op2 = Map.of("op", "delete", "anchor", a0);
+      List<Object> ops = List.of(op0, op1, op2);
+      String beforeXml = doc.raw().getDocument().getBody().xmlText();
+
+      PatchResult dry = PatchEngine.applyFromRead(doc, ops, REPORT_CN, true, rs, 1L);
+      assertThat(dry.dryRun()).isTrue();
+      assertThat(dry.planned().toString()).contains(a1).contains(a0);
+      assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(beforeXml);
+
+      PatchResult applied = PatchEngine.applyFromRead(doc, ops, REPORT_CN, false, rs, 1L);
+      assertThat(applied.applied()).isEqualTo(3);
+      assertThat(applied.changed()).containsExactly(a1, a0);
+      assertThat(doc.paragraphs()).extracting(Paragraph::text).containsExactly("丙", "乙改");
+      assertThat(ops).hasSize(3);
+      assertThat(op1.get("anchor")).isEqualTo(" " + a1 + " ");
+    }
+  }
+
+  @Test
+  void strictNoPositionOpsRedundantAnchorAndClaimOrder() {
+    try (Document doc = Docx.create()) {
+      doc.addParagraph("甲");
+      doc.addParagraph("乙");
+      String rootId = doc.paragraph(0).addComment("审", "请确认").id();
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String a0 = "p0@" + rs.viewId();
+
+      // 无快照下无位置 op 单独/同批执行成功，且 start/end/footer/header 不计位置锚点回执
+      List<Object> noPos =
+          ops(
+              op("op", "insert", "position", "start", "block", "头"),
+              op("op", "insert", "block", "尾"),
+              op("op", "footer.set_page_number"),
+              op("op", "header.set_text", "text", "页眉"),
+              op("op", "comment.reply", "comment_id", rootId, "text", "同意", "author", "复核"));
+      assertThat(PatchEngine.applyFromRead(doc, noPos, REPORT_CN, true, null, 1L).applied())
+          .isEqualTo(5);
+      PatchResult executed = PatchEngine.applyFromRead(doc, noPos, REPORT_CN, false, null, 1L);
+      assertThat(executed.changed()).containsExactly("footer", "header", "comment#" + rootId);
+      assertThat(doc.paragraphs().get(0).text()).isEqualTo("头");
+      assertThat(doc.paragraphs().get(doc.paragraphs().size() - 1).text()).isEqualTo("尾");
+
+      // 无位置 op 传当前有效非空 anchor → INVALID_ARGUMENT（不是 STALE_REF）；空串/空白视为省略
+      for (Map<String, Object> bad :
+          List.of(
+              op("op", "insert", "position", "start", "block", "x", "anchor", a0),
+              op("op", "insert", "position", "end", "block", "x", "anchor", a0),
+              op("op", "footer.set_page_number", "anchor", a0),
+              op("op", "header.set_text", "text", "x", "anchor", "t0@" + rs.viewId()),
+              op(
+                  "op",
+                  "comment.reply",
+                  "comment_id",
+                  rootId,
+                  "text",
+                  "x",
+                  "author",
+                  "y",
+                  "anchor",
+                  a0))) {
+        assertPatchCode(
+            ToolResultCode.INVALID_ARGUMENT,
+            () -> PatchEngine.applyFromRead(doc, ops(bad), REPORT_CN, false, rs, 1L));
+      }
+      assertThat(
+              PatchEngine.applyFromRead(
+                      doc,
+                      ops(op("op", "footer.set_page_number", "anchor", "  ")),
+                      REPORT_CN,
+                      false,
+                      null,
+                      1L)
+                  .applied())
+          .isEqualTo(1);
+
+      try (Document clean = Docx.create()) {
+        clean.addParagraph("甲");
+        clean.addParagraph("乙");
+        ReadSnapshot cleanRs = MarkdownView.renderForEdit(clean, 0, "doc-1", 1L).snapshot();
+        String cleanA0 = "p0@" + cleanRs.viewId();
+
+        // 同批两个无效裸值先撞 requireParagraph 返回 INVALID_REF（op[0]），不会被 claimAnchor 独占拦截
+        PatchException bareErr =
+            catchPatchException(
+                () ->
+                    PatchEngine.applyFromRead(
+                        clean,
+                        ops(
+                            op("op", "replace_text", "anchor", "p1", "find", "乙", "text", "改1"),
+                            op("op", "replace_text", "anchor", "p1", "find", "乙", "text", "改2")),
+                        REPORT_CN,
+                        false,
+                        cleanRs,
+                        1L));
+        assertThat(bareErr.code()).isEqualTo(ToolResultCode.INVALID_REF);
+        assertThat(bareErr.getMessage()).contains("op[0]");
+
+        // 同段两个有效改文本 op 独占拒绝，提示含「拆」与「read_document」重读指引
+        PatchException claimErr =
+            catchPatchException(
+                () ->
+                    PatchEngine.applyFromRead(
+                        clean,
+                        ops(
+                            op("op", "replace_text", "anchor", cleanA0, "find", "甲", "text", "甲1"),
+                            op("op", "replace_text", "anchor", cleanA0, "find", "甲", "text", "甲2")),
+                        REPORT_CN,
+                        false,
+                        cleanRs,
+                        1L));
+        assertThat(claimErr.code()).isEqualTo(ToolResultCode.INVALID_ARGUMENT);
+        assertThat(claimErr.getMessage())
+            .contains("至多一个改文本 op")
+            .contains("拆")
+            .contains("read_document");
+
+        // 先删后用同一合法锚点 → INVALID_ARGUMENT（已删检查在锚点合法性之后）
+        assertPatchCode(
+            ToolResultCode.INVALID_ARGUMENT,
+            () ->
+                PatchEngine.applyFromRead(
+                    clean,
+                    ops(
+                        op("op", "delete", "anchor", cleanA0),
+                        op("op", "replace_text", "anchor", cleanA0, "find", "甲", "text", "改")),
+                    REPORT_CN,
+                    false,
+                    cleanRs,
+                    1L));
+      }
+    }
+  }
+
+  private static PatchException catchPatchException(Runnable action) {
+    try {
+      action.run();
+    } catch (PatchException e) {
+      return e;
+    }
+    throw new AssertionError("预期抛出 PatchException 但未抛出");
+  }
+
+  private static void assertPatchCode(ToolResultCode expected, Runnable action) {
+    PatchException e = catchPatchException(action);
+    assertThat(e.code()).as("错误码不符，消息：%s", e.getMessage()).isEqualTo(expected);
+  }
+
+  // ==================== C3：批注回复父锚点预检与同批冲突（PatchEngine 层） ====================
+
+  private static final String W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  private static final String W14_NS = "http://schemas.microsoft.com/office/word/2010/wordml";
+
+  @Test
+  void c3PatchReplyPlainAndHashIdsOnBodyAndCellWritesSiblingXml(@TempDir Path tmp)
+      throws Exception {
+    Path file = tmp.resolve("c3-reply.docx");
+    String rootBody;
+    String rootCell;
+    String replyBody;
+    String replyCell;
+    try (Document doc = Docx.create()) {
+      rootBody = doc.addParagraph("正文被评段落").addComment("审", "正文意见").id();
+      var cell = doc.addTable().addRow().addCell().text("格内文字");
+      rootCell = cell.paragraph(0).addComment("审", "格内意见").id();
+      // legacy apply 入口：comment_id 同时验证不带 # 与带 #
+      PatchResult r =
+          PatchEngine.apply(
+              doc,
+              ops(
+                  op("op", "comment.reply", "comment_id", rootBody, "text", "回复正文根", "author", "甲"),
+                  op(
+                      "op",
+                      "comment.reply",
+                      "comment_id",
+                      "#" + rootCell,
+                      "text",
+                      "回复格内根",
+                      "author",
+                      "乙")),
+              REPORT_CN,
+              false);
+      assertThat(r.changed()).containsExactly("comment#" + rootBody, "comment#" + rootCell);
+      doc.save(file);
+      replyBody = findReplyIdByParent(doc, rootBody);
+      replyCell = findReplyIdByParent(doc, rootCell);
+    }
+    assertCleanReplyXmlAndThread(file, rootBody, replyBody);
+    assertCleanReplyXmlAndThread(file, rootCell, replyCell);
+  }
+
+  @Test
+  void c3StrictSameRootTwoRepliesInBatchSucceed(@TempDir Path tmp) throws Exception {
+    Path file = tmp.resolve("c3-two-replies.docx");
+    String rootId;
+    try (Document doc = Docx.create()) {
+      rootId = doc.addParagraph("多回复根段落").addComment("审", "根意见").id();
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      List<Object> batch =
+          List.of(
+              Map.of("op", "comment.reply", "comment_id", rootId, "text", "回复一", "author", "甲"),
+              Map.of(
+                  "op", "comment.reply", "comment_id", "#" + rootId, "text", "回复二", "author", "乙"));
+      assertThat(PatchEngine.applyFromRead(doc, batch, REPORT_CN, true, rs, 1L).dryRun()).isTrue();
+      assertThat(doc.comments().list()).hasSize(1);
+      PatchResult done = PatchEngine.applyFromRead(doc, batch, REPORT_CN, false, rs, 1L);
+      assertThat(done.changed()).containsExactly("comment#" + rootId, "comment#" + rootId);
+      doc.save(file);
+    }
+    try (Document reopened = Docx.open(file)) {
+      List<String> replyIds = new ArrayList<>();
+      for (var c : reopened.comments().list()) {
+        if (rootId.equals(c.parentId().orElse(null))) {
+          replyIds.add(c.id());
+        }
+      }
+      assertThat(replyIds).hasSize(2);
+      assertCleanReplyDomOnDocument(reopened, rootId, replyIds.get(0), replyIds.get(1));
+    }
+  }
+
+  @Test
+  void c3StrictReplyAndRangeReplaceBothOrdersSucceed(@TempDir Path tmp) throws Exception {
+    for (boolean replyFirst : new boolean[] {true, false}) {
+      Path file = tmp.resolve("c3-mix-" + replyFirst + ".docx");
+      String rootId;
+      try (Document doc = Docx.create()) {
+        rootId = doc.addParagraph("第一段正文内容").addComment("审", "意见").id();
+        ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+        String p0 = "p0@" + rs.viewId();
+        Map<String, Object> rep =
+            Map.of("op", "replace_text", "anchor", p0, "find", "正文内容", "text", "新正文");
+        Map<String, Object> reply =
+            Map.of("op", "comment.reply", "comment_id", "#" + rootId, "text", "同意", "author", "复核");
+        PatchResult done =
+            PatchEngine.applyFromRead(
+                doc,
+                replyFirst ? List.of(reply, rep) : List.of(rep, reply),
+                REPORT_CN,
+                false,
+                rs,
+                1L);
+        assertThat(done.applied()).isEqualTo(2);
+        assertThat(doc.paragraph(0).text()).isEqualTo("第一段新正文");
+        doc.save(file);
+      }
+      try (Document reopened = Docx.open(file)) {
+        assertThat(reopened.paragraph(0).text()).isEqualTo("第一段新正文");
+        String replyId = findReplyIdByParent(reopened, rootId);
+        assertCleanReplyDomOnDocument(reopened, rootId, replyId);
+        assertCleanReplyXmlAndThread(file, rootId, replyId);
+      }
+    }
+  }
+
+  @Test
+  void c3BrokenParentAnchorPreflightRejectedWithoutSideEffects(@TempDir Path tmp) {
+    for (String mode : new String[] {"missingStart", "nestedStart", "refRunWithText"}) {
+      try (Document doc = Docx.create()) {
+        doc.addParagraph("别的段");
+        var p = doc.addParagraph("带批注段落");
+        String rootId = p.addComment("审", "意见").id();
+        // 去掉父批注首段 w14:paraId，制造父属性本不具备的条件以验证预检不补写
+        org.w3c.dom.Element pDom = (org.w3c.dom.Element) p.raw().getCTP().getDomNode();
+        assertThat(pDom).isNotNull();
+        pDom.removeAttributeNS(W14_NS, "paraId");
+
+        if ("missingStart".equals(mode)) {
+          org.w3c.dom.Element s = uniqueDomById(doc, "commentRangeStart", rootId);
+          s.getParentNode().removeChild(s);
+        } else if ("nestedStart".equals(mode)) {
+          org.w3c.dom.Element s = uniqueDomById(doc, "commentRangeStart", rootId);
+          org.w3c.dom.Element nestedR = s.getOwnerDocument().createElementNS(W_NS, "w:r");
+          org.w3c.dom.Element t = s.getOwnerDocument().createElementNS(W_NS, "w:t");
+          t.appendChild(t.getOwnerDocument().createTextNode("嵌套"));
+          nestedR.appendChild(t);
+          s.appendChild(nestedR);
+        } else {
+          org.w3c.dom.Element ref = uniqueDomById(doc, "commentReference", rootId);
+          org.w3c.dom.Element r = (org.w3c.dom.Element) ref.getParentNode();
+          org.w3c.dom.Element t = r.getOwnerDocument().createElementNS(W_NS, "w:t");
+          t.appendChild(t.getOwnerDocument().createTextNode("混入文字"));
+          r.appendChild(t);
+        }
+
+        ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+        String bodyXmlBefore = doc.raw().getDocument().getBody().xmlText();
+        List<String> partsBefore = partsAndRelsSnapshot(doc);
+        int commentCountBefore = doc.comments().list().size();
+        assertThat(pDom.getAttributeNS(W14_NS, "paraId")).isEmpty();
+        // 历史坏文档读侧仍容错可读
+        assertThat(doc.comments().get(rootId).id()).isEqualTo(rootId);
+        assertThat(doc.comments().list()).isNotEmpty();
+        for (boolean dryRun : new boolean[] {true, false}) {
+          PatchException legacyErr =
+              catchPatchException(
+                  () ->
+                      PatchEngine.apply(
+                          doc,
+                          ops(
+                              op(
+                                  "op",
+                                  "comment.reply",
+                                  "comment_id",
+                                  rootId,
+                                  "text",
+                                  "回",
+                                  "author",
+                                  "甲")),
+                          REPORT_CN,
+                          dryRun));
+          assertThat(legacyErr.code()).isEqualTo(ToolResultCode.INVALID_ARGUMENT);
+          assertThat(legacyErr.getMessage())
+              .contains("op[0]")
+              .contains("#" + rootId)
+              .contains("不支持回复");
+          assertThat(legacyErr.getMessage()).doesNotContain("文档未被修改");
+
+          PatchException strictErr =
+              catchPatchException(
+                  () ->
+                      PatchEngine.applyFromRead(
+                          doc,
+                          List.of(
+                              Map.of(
+                                  "op",
+                                  "comment.reply",
+                                  "comment_id",
+                                  "#" + rootId,
+                                  "text",
+                                  "回",
+                                  "author",
+                                  "甲")),
+                          REPORT_CN,
+                          dryRun,
+                          rs,
+                          1L));
+          assertThat(strictErr.code()).isEqualTo(ToolResultCode.INVALID_ARGUMENT);
+          assertThat(strictErr.getMessage()).contains("op[0]").contains("#" + rootId);
+        }
+
+        assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyXmlBefore);
+        assertThat(partsAndRelsSnapshot(doc)).isEqualTo(partsBefore);
+        assertThat(partsBefore.stream().noneMatch(s -> s.contains("commentsExtended.xml")))
+            .isTrue();
+        assertThat(doc.comments().list()).hasSize(commentCountBefore);
+        assertThat(pDom.getAttributeNS(W14_NS, "paraId")).isEmpty();
+      }
+    }
+  }
+
+  @Test
+  void c3ReplyTargetInvalidIdsReturnInvalidArgumentCode() {
+    try (Document doc = sample()) {
+      String rootId = doc.paragraph(1).addComment("审", "根").id();
+      String replyId = doc.comments().reply(rootId, "甲", "已有回复").id();
+      for (String badId : new String[] {"#", " # ", "999", replyId}) {
+        PatchException e =
+            catchPatchException(
+                () ->
+                    PatchEngine.apply(
+                        doc,
+                        ops(
+                            op(
+                                "op",
+                                "comment.reply",
+                                "comment_id",
+                                badId,
+                                "text",
+                                "x",
+                                "author",
+                                "甲")),
+                        REPORT_CN,
+                        false));
+        assertThat(e.code()).isEqualTo(ToolResultCode.INVALID_ARGUMENT);
+        assertThat(e.getMessage()).contains("op[0]");
+      }
+    }
+  }
+
+  @Test
+  void c3DeleteAndReplyConflictBothOrdersAtomic() {
+    for (boolean replyFirst : new boolean[] {true, false}) {
+      try (Document doc = Docx.create()) {
+        doc.addParagraph("保留段甲");
+        String rootId = doc.addParagraph("待删段乙含批注").addComment("审", "根批注").id();
+        ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+        String bodyBefore = doc.raw().getDocument().getBody().xmlText();
+        List<String> partsBefore = partsAndRelsSnapshot(doc);
+        String p1 = "p1@" + rs.viewId();
+
+        Map<String, Object> delLegacy = Map.of("op", "delete", "anchor", "p1");
+        Map<String, Object> repLegacy =
+            Map.of("op", "comment.reply", "comment_id", rootId, "text", "回", "author", "甲");
+        Map<String, Object> delStrict = Map.of("op", "delete", "anchor", p1);
+        Map<String, Object> repStrict =
+            Map.of("op", "comment.reply", "comment_id", "#" + rootId, "text", "回", "author", "甲");
+
+        for (boolean dryRun : new boolean[] {true, false}) {
+          PatchException e1 =
+              catchPatchException(
+                  () ->
+                      PatchEngine.apply(
+                          doc,
+                          replyFirst
+                              ? List.of(repLegacy, delLegacy)
+                              : List.of(delLegacy, repLegacy),
+                          REPORT_CN,
+                          dryRun));
+          assertConflictMsg(e1, rootId);
+          PatchException e2 =
+              catchPatchException(
+                  () ->
+                      PatchEngine.applyFromRead(
+                          doc,
+                          replyFirst
+                              ? List.of(repStrict, delStrict)
+                              : List.of(delStrict, repStrict),
+                          REPORT_CN,
+                          dryRun,
+                          rs,
+                          1L));
+          assertConflictMsg(e2, rootId);
+        }
+        assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyBefore);
+        assertThat(partsAndRelsSnapshot(doc)).isEqualTo(partsBefore);
+        assertThat(doc.comments().list()).hasSize(1);
+        assertThat(doc.paragraphs()).hasSize(2);
+      }
+    }
+  }
+
+  @Test
+  void c3TableSetCellAndReplyConflictAllFourCombosAndKeepUnsavedChanges() {
+    for (String text : new String[] {"新值", "**新值加粗**"}) {
+      for (boolean replyFirst : new boolean[] {true, false}) {
+        try (Document doc = Docx.create()) {
+          doc.addParagraph("预改段原文字");
+          doc.paragraph(0).runs().get(0).text("预存未保存修改"); // 调用前已存在的内存未保存改动
+          var table = doc.addTable();
+          var row = table.addRow();
+          row.addCell().text("原格文字");
+          row.addCell().text("邻格");
+          String rootId = row.cell(0).paragraph(0).addComment("审", "格批注").id();
+
+          List<String> partsBefore = partsAndRelsSnapshot(doc);
+          ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+          String t0 = "t0@" + rs.viewId();
+          Map<String, Object> setLegacy =
+              Map.of("op", "table.set_cell", "anchor", "t0", "row", 0, "col", 0, "text", text);
+          Map<String, Object> repLegacy =
+              Map.of("op", "comment.reply", "comment_id", rootId, "text", "回", "author", "甲");
+          Map<String, Object> setStrict =
+              Map.of("op", "table.set_cell", "anchor", t0, "row", 0, "col", 0, "text", text);
+          Map<String, Object> repStrict =
+              Map.of("op", "comment.reply", "comment_id", "#" + rootId, "text", "回", "author", "甲");
+
+          for (boolean dryRun : new boolean[] {true, false}) {
+            PatchException e1 =
+                catchPatchException(
+                    () ->
+                        PatchEngine.apply(
+                            doc,
+                            replyFirst
+                                ? List.of(repLegacy, setLegacy)
+                                : List.of(setLegacy, repLegacy),
+                            REPORT_CN,
+                            dryRun));
+            assertConflictMsg(e1, rootId);
+            assertThat(e1.getMessage()).contains("table.set_cell");
+            PatchException e2 =
+                catchPatchException(
+                    () ->
+                        PatchEngine.applyFromRead(
+                            doc,
+                            replyFirst
+                                ? List.of(repStrict, setStrict)
+                                : List.of(setStrict, repStrict),
+                            REPORT_CN,
+                            dryRun,
+                            rs,
+                            1L));
+            assertConflictMsg(e2, rootId);
+          }
+
+          // 预先未保存改动仍在；格文字未变；批注与部件关系未变
+          assertThat(doc.paragraph(0).text()).isEqualTo("预存未保存修改");
+          assertThat(row.cell(0).text()).contains("原格文字").doesNotContain("新值");
+          assertThat(partsAndRelsSnapshot(doc)).isEqualTo(partsBefore);
+          assertThat(doc.comments().list()).hasSize(1);
+        }
+      }
+    }
+  }
+
+  @Test
+  void c3AllowedNonConflictingCombinationsNotOverBlocked() {
+    for (boolean replyFirst : new boolean[] {true, false}) {
+      // 删段 A + 回复异段 B 根批注（两种顺序）
+      try (Document doc = Docx.create()) {
+        doc.addParagraph("将被删的段A");
+        doc.addParagraph("保留段B");
+        String rootB = doc.paragraph(1).addComment("审", "B批注").id();
+        Map<String, Object> del = Map.of("op", "delete", "anchor", "p0");
+        Map<String, Object> rep =
+            Map.of("op", "comment.reply", "comment_id", rootB, "text", "回B", "author", "甲");
+        PatchEngine.apply(
+            doc, replyFirst ? List.of(rep, del) : List.of(del, rep), REPORT_CN, false);
+        assertThat(doc.paragraphs()).hasSize(1);
+        assertThat(doc.paragraph(0).text()).isEqualTo("保留段B");
+        assertThat(doc.comments().list()).hasSize(2);
+      }
+    }
+
+    // 改格 C0 + 回复另一格 C1 根批注；以及改首段而回复/批注在同格第二段（strict）
+    try (Document doc = Docx.create()) {
+      var row = doc.addTable().addRow();
+      var c0 = row.addCell().text("C0原");
+      var c1 = row.addCell().text("C1原");
+      String rootC1 = c1.paragraph(0).addComment("审", "C1批注").id();
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String t0 = "t0@" + rs.viewId();
+      PatchEngine.applyFromRead(
+          doc,
+          List.of(
+              Map.of("op", "table.set_cell", "anchor", t0, "row", 0, "col", 0, "text", "C0改"),
+              Map.of("op", "comment.reply", "comment_id", rootC1, "text", "回C1", "author", "甲")),
+          REPORT_CN,
+          false,
+          rs,
+          1L);
+      assertThat(c0.text()).isEqualTo("C0改");
+      assertThat(c1.text()).contains("C1原");
+      assertThat(findReplyIdByParent(doc, rootC1)).isNotNull();
+    }
+
+    try (Document doc = Docx.create()) {
+      var cell = doc.addTable().addRow().addCell().text("首段原文字");
+      cell.addParagraph().addRun("第二段带批注");
+      String rootSecond = cell.paragraph(1).addComment("审", "二段批注").id();
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String t0 = "t0@" + rs.viewId();
+      PatchResult done =
+          PatchEngine.applyFromRead(
+              doc,
+              List.of(
+                  Map.of(
+                      "op",
+                      "comment.reply",
+                      "comment_id",
+                      rootSecond,
+                      "text",
+                      "回二段",
+                      "author",
+                      "甲"),
+                  Map.of(
+                      "op", "table.set_cell", "anchor", t0, "row", 0, "col", 0, "text", "首段新文字")),
+              REPORT_CN,
+              false,
+              rs,
+              1L);
+      assertThat(done.applied()).isEqualTo(2);
+      assertThat(cell.paragraph(0).text()).isEqualTo("首段新文字");
+      assertThat(cell.paragraphs()).hasSize(2);
+      assertThat(cell.paragraph(1).text()).isEqualTo("第二段带批注");
+      assertThat(findReplyIdByParent(doc, rootSecond)).isNotNull();
+      assertThat(cell.paragraph(1).comments()).isNotEmpty();
+    }
+  }
+
+  private static void assertConflictMsg(PatchException e, String rootId) {
+    assertThat(e.code()).isEqualTo(ToolResultCode.INVALID_ARGUMENT);
+    assertThat(e.getMessage())
+        .contains("op[0]")
+        .contains("op[1]")
+        .contains("#" + rootId)
+        .contains("comment.reply")
+        .contains("read_document")
+        .contains("拆");
+    assertThat(e.getMessage()).doesNotContain("文档未被修改");
+  }
+
+  private static String findReplyIdByParent(Document doc, String parentId) {
+    for (var c : doc.comments().list()) {
+      if (parentId.equals(c.parentId().orElse(null))) {
+        return c.id();
+      }
+    }
+    throw new AssertionError("未找到父批注回复: " + parentId);
+  }
+
+  private static void assertCleanReplyXmlAndThread(Path docx, String rootId, String replyId)
+      throws Exception {
+    org.w3c.dom.Element docRoot = parseZipPart(docx, "word/document.xml");
+    org.w3c.dom.Element commentsRoot = parseZipPart(docx, "word/comments.xml");
+    assertCleanReplyDom(docRoot, commentsRoot, rootId, replyId);
+  }
+
+  private static void assertCleanReplyDomOnDocument(Document doc, String... ids) {
+    org.w3c.dom.Node docRoot = doc.raw().getDocument().getDomNode();
+    org.w3c.dom.Node commentsRoot = doc.raw().getDocComments().getCtComments().getDomNode();
+    assertCleanReplyDom(docRoot, commentsRoot, ids);
+  }
+
+  private static void assertCleanReplyDom(
+      org.w3c.dom.Node docRoot, org.w3c.dom.Node commentsRoot, String... ids) {
+    for (String id : ids) {
+      List<org.w3c.dom.Element> starts = collectDomById(docRoot, "commentRangeStart", id);
+      List<org.w3c.dom.Element> ends = collectDomById(docRoot, "commentRangeEnd", id);
+      List<org.w3c.dom.Element> refs = collectDomById(docRoot, "commentReference", id);
+      assertThat(starts).as("start id=%s 唯一", id).hasSize(1);
+      assertThat(ends).as("end id=%s 唯一", id).hasSize(1);
+      assertThat(refs).as("ref id=%s 唯一", id).hasSize(1);
+      assertThat(collectDomById(commentsRoot, "comment", id))
+          .as("comments.xml 条目 id=%s 唯一", id)
+          .hasSize(1);
+
+      org.w3c.dom.Element s = starts.get(0);
+      org.w3c.dom.Element e = ends.get(0);
+      org.w3c.dom.Node refRun = refs.get(0).getParentNode();
+      org.w3c.dom.Node p = s.getParentNode();
+      assertThat(p.getNamespaceURI()).isEqualTo(W_NS);
+      assertThat(p.getLocalName()).isEqualTo("p");
+      assertThat(e.getParentNode()).isSameAs(p);
+      assertThat(refRun.getNamespaceURI()).isEqualTo(W_NS);
+      assertThat(refRun.getLocalName()).isEqualTo("r");
+      assertThat(refRun.getParentNode()).as("引用 run 是同一 w:p 直接子节点").isSameAs(p);
+
+      // 起点/终点为空标记（无嵌套元素），引用 run 内仅 rPr + 引用无文字
+      assertThat(elementChildren(s)).as("start 无嵌套元素").isEmpty();
+      assertThat(elementChildren(e)).as("end 无嵌套元素").isEmpty();
+      List<org.w3c.dom.Element> refRunChildren = elementChildren(refRun);
+      assertThat(refRunChildren).hasSizeBetween(1, 2);
+      for (org.w3c.dom.Element child : refRunChildren) {
+        assertThat(
+                child.getLocalName().equals("rPr")
+                    || child.getLocalName().equals("commentReference"))
+            .as("引用 run 子元素只允许 rPr/commentReference，实际 %s", child.getLocalName())
+            .isTrue();
+      }
+
+      // 同段顺序：start < end < refRun
+      int si = childIndex(p, s);
+      int ei = childIndex(p, e);
+      int ri = childIndex(p, refRun);
+      assertThat(si).isLessThan(ei);
+      assertThat(ei).isLessThan(ri);
+    }
+  }
+
+  private static int childIndex(org.w3c.dom.Node parent, org.w3c.dom.Node child) {
+    org.w3c.dom.NodeList nl = parent.getChildNodes();
+    for (int i = 0; i < nl.getLength(); i++) {
+      if (nl.item(i) == child) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static List<org.w3c.dom.Element> elementChildren(org.w3c.dom.Node node) {
+    List<org.w3c.dom.Element> out = new ArrayList<>();
+    org.w3c.dom.NodeList nl = node.getChildNodes();
+    for (int i = 0; i < nl.getLength(); i++) {
+      if (nl.item(i) instanceof org.w3c.dom.Element) {
+        out.add((org.w3c.dom.Element) nl.item(i));
+      }
+    }
+    return out;
+  }
+
+  private static org.w3c.dom.Element parseZipPart(Path docx, String entry) throws Exception {
+    try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(docx.toFile())) {
+      java.util.zip.ZipEntry ze = zf.getEntry(entry);
+      assertThat(ze).as("docx 内存在 %s", entry).isNotNull();
+      javax.xml.parsers.DocumentBuilderFactory f =
+          javax.xml.parsers.DocumentBuilderFactory.newInstance();
+      f.setNamespaceAware(true);
+      try (java.io.InputStream in = zf.getInputStream(ze)) {
+        return f.newDocumentBuilder().parse(in).getDocumentElement();
+      }
+    }
+  }
+
+  private static List<org.w3c.dom.Element> collectDomById(
+      org.w3c.dom.Node node, String localName, String id) {
+    List<org.w3c.dom.Element> out = new ArrayList<>();
+    if (node instanceof org.w3c.dom.Element
+        && W_NS.equals(node.getNamespaceURI())
+        && localName.equals(node.getLocalName())
+        && id.equals(((org.w3c.dom.Element) node).getAttributeNS(W_NS, "id"))) {
+      out.add((org.w3c.dom.Element) node);
+    }
+    org.w3c.dom.NodeList nl = node.getChildNodes();
+    for (int i = 0; i < nl.getLength(); i++) {
+      out.addAll(collectDomById(nl.item(i), localName, id));
+    }
+    return out;
+  }
+
+  private static org.w3c.dom.Element uniqueDomById(Document doc, String localName, String id) {
+    List<org.w3c.dom.Element> list =
+        collectDomById(doc.raw().getDocument().getDomNode(), localName, id);
+    assertThat(list).hasSize(1);
+    return list.get(0);
+  }
+
+  private static List<String> partsAndRelsSnapshot(Document doc) {
+    List<String> out = new ArrayList<>();
+    try {
+      for (org.apache.poi.openxml4j.opc.PackagePart p :
+          doc.raw().getPackagePart().getPackage().getParts()) {
+        out.add("part:" + p.getPartName().getName());
+      }
+      for (org.apache.poi.openxml4j.opc.PackageRelationship r :
+          doc.raw().getPackagePart().getRelationships()) {
+        out.add("rel:" + r.getRelationshipType() + "->" + r.getTargetURI());
+      }
+    } catch (org.apache.poi.openxml4j.exceptions.InvalidFormatException e) {
+      throw new IllegalStateException("读取部件/关系清单失败", e);
+    }
+    java.util.Collections.sort(out);
+    return out;
   }
 
   // ==================== fixture ====================

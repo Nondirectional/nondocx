@@ -134,7 +134,7 @@ tools.registerSubAgent("review_intent", "...")
 
 单 Agent 持久记忆窗口（`MessageWindowChatMemory`，按条数淘汰不按 token）会被写工具结果/复审结论撑爆。SubAgent 的"无记忆"曾是天然 GC 边界，回归后必须手动重建等价机制：
 
-- **α 写工具瘦身**：写工具（insert/replace/delete body、table、修订等）的 `AfterToolCall` 把结果改写为一行确认（"✓ insert_paragraph：已插入"）。LLM 刚写完，不需回显全文。
+- **α 写工具瘦身**：写工具（insert/replace/delete body、table、修订等）的 `AfterToolCall` 把结果改写为一行确认（"✓ insert_paragraph：已插入"）。LLM 刚写完，不需回显全文。**精确边界（`AgentBridge.slimWriteResult`）**：它只输出 `✓/✗ + tool + "：" + parsed.message()`，**丢弃 `code`、`data` 与 `suggestion`**（`ToolResultRenderer` 的 `message` 字段不含尾附的 `[code]` 也不含 `suggestion`）。因此编译器严格入口（`edit_document` 等）所有**预检拒绝**的 `message` 本身必须自含：`op[i]` 与失败锚点/批注 `#id`、原因、「文档未被修改」承诺以及恢复办法（如「重新 `read_document` 按内容选完整锚点」），**禁止**把恢复指引只放进 `suggestion` 或 `data`；执行期意外异常消息则必须写「可能部分修改」而不得含「未被修改」。
 - **β note 隔离**：`review_intent` 复审结论原文挂 `Message.note("review_report", 全文)`（`llmVisible=false`：不占窗口、不喂 LLM），紧凑摘要（`summarizeReview`：三态 + 截断 diff）作真工具结果喂 LLM。
 - **读工具保持全量**：`view_*`/`current_document` 的输出是 LLM 推理的必要输入，不瘦身。
 
@@ -276,15 +276,15 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
 ## Convention: 编译器工具面（compiler surface，实验性）
 
 「文档 IR + 编译器」路线（`docs/11` §5 P1）落成了第 9 组工具 `CompilerTools`
-（`create_document` / `read_document` / `validate_document`，能力清单 EXPERIMENTAL 级）。
-工具面约定：
+（`create_document` / `read_document` / `validate_document` / `edit_document` / `fill_template` /
+`render_preview` 共 6 个 `@ToolDef` 工具，能力清单 EXPERIMENTAL 级）。工具面约定：
 
 - **会话换血不换柄**：`create_document` 经 `ToolkitToolContext.replaceSessionDocument`
   替换 docId 背后的 Document（与 `SessionTools.reopen` 同一路径）：句柄不变、generation+1、
-  旧元素引用失效。失败路径（解析/编译/profile 错误）**不触碰会话**。
-- **demo/eval 的 full 面不 scan `compiler`**（保持 58 入口基线可对比）；compiler 面由
-  应用层显式组装：`current_document` + `compiler` 四工具（create/read/validate/edit）
-  + 只读 `review_intent` = 6 入口。
+  旧元素引用失效（同时经 `ReferenceContext.invalidate(docId)` 释放位置读取快照）。失败路径（解析/编译/profile 错误）**不触碰会话与快照**。
+- **demo/eval 的 full 面不 scan `compiler`**（保持 full 58 = 57 regular + 1 review 基线可对比）；compiler 面由
+  应用层显式组装：`current_document` + `toolkit.compiler` 6 个普通工具 = **7 个普通入口**，
+  + 只读 `review_intent` SubAgent = **8 入口**（`SurfaceSwitchTest#compilerSurfaceExposesExactlyEightEntries` 与 `EvalRunnerTest#compilerSurfaceExposesEightEntriesOnly` 锁定；早期「6 入口」为未加 fill/render 时的旧计数，已废弃）。
 - **demo 默认 compiler 面**（2026-10-30 起）：`AgentBridge.buildToolRegistry(surface,…)`
   按面装配（compiler = documentTools + `toolkit.compiler`；full = 原六组 scan），
   `NONDOCX_AGENT_SURFACE=full` 回退。**配套必须随面切换**：system prompt
@@ -298,23 +298,68 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
   core 提供公开分离 API 前不要在其它工具类复制此逻辑）。
 - **评测 A/B**：`EvalMain --surface full|compiler --group baseline|create`；create 组
   （5 条从零建文档任务）两面通用，是「调用数 10+ → 2~3」假设的判定口径。
-  `EvalRunnerTest#compilerSurfaceExposesFiveEntriesOnly` 锁死 5 入口数。
-- **read/write 同构**：`read_document` 输出的 Markdown（短 ID 锚点是 HTML 注释）可原样
-  再作为 `create_document` 输入——解析器把 `<!-- … -->` 当元数据剥掉，round-trip 不产生
-  脏块。改输出格式时保持这一性质（`CompilerPipelineTest#markdownViewRoundTripsCompiledDocument`）。
-- **edit_document 原子性与范围结构预检**（P2，2026-12-29 首期强化）：`PatchEngine` 先 preflight
-  全部 op（锚点存在/参数合法/find 非空且在文中（非重叠命中非空）/行列在界/表格块仅 end/前序删除的锚点
-  不得复用/批注 id 存在且是根批注），且对 `replace_text`/`tracked.delete`/`tracked.replace`/
+  `EvalRunnerTest#compilerSurfaceExposesEightEntriesOnly` 锁死 compiler **8 入口**数（早期 5 入口测试名已废弃）。
+- **read/write 同构与完整锚点格式**（2026-12-29 第二期更新）：工具层 `read_document` 输出紧凑 Markdown，
+  段尾/表尾为 `<!-- pN@viewId -->` / `<!-- tN@viewId -->`（`viewId` 为每次成功读取新生成的 8 字节随机小写 hex 16 字符，
+  同一视图共享同一 `viewId`；批注行 `<!-- 批注 pN@viewId #id [作者]: … -->`，回复行带 `回复#父id`）。
+  `ops[].anchor` 位置值是**注释内的完整 token**（如 `p1@7cd41a036b29e50f`，不带 `<!-- -->`）。所有锚点都是 HTML 注释，
+  视图可原样作为 `create_document` 输入（`MarkdownParser` 剥注释 round-trip 不产生脏块）。**列表项锚点行尾内联**：
+  `MarkdownParser` 列表分支必须对剥掉 `TRAILING_COMMENT` 后的 `lines[i]`（不是未剥注释原行，也不是已 `trim()` 丢缩进的 `line`）
+  匹配 `LIST_BULLET`/`LIST_NUMBER`，否则行尾 `<!-- pN@… -->` 会残留进列表项正文或丢嵌套缩进 `level`（`MarkdownParser` 两行修正 +
+  `CompilerPipelineTest` 锁定）。底层 Java `MarkdownView.render(Document,int)` 仍输出裸 `<!-- pN -->`/`<!-- tN -->` 供旧调用方使用。
+- **读取快照（`ReadSnapshot`）与严格寻址**（第二期核心契约）：
+  - `CompilerTools.readDocument` 调 `MarkdownView.renderForEdit(doc, maxChars, docId, generation)`，先把正文+页眉+页脚+修订行
+    **全部渲染完**再统一按预算（默认 6000，`maxChars<=0` 取默认）截断：优先 `lastIndexOf('\n', limit)` 按行切，避开代理对；
+    切点若落在已登记真注释区间 `(start, end)` 内部则退到该行行首。只发布注释区间 `end <= cut` 的完整标记进 `ReadSnapshot`；
+    表尾标记未完整展示时该表不登记（表中截断不可定位）；段尾已展示而批注行被截掉时段仍有效。token 与目标引用在**生成注释时当场记录**，
+    **禁止**用正则扫最终字符串反推（正文可能含伪造 `<!-- p1@… -->`）。`paragraphs` 记 `{index, paragraph.raw()}`，`tables` 记
+    `{index, table.raw(), rowCount, 各行真实格数, 投影真实可写格的 cell.raw()}`（补白格与超出首行投影列数的多余格不可写；空表登记标记但保留原空表业务拒绝）。
+  - `ReadSnapshot` 在发布后不可变，字段绑定 `docId/generation/documentIdentity(=doc.raw())/viewId`，存于会话共享的 `ReferenceContext`
+    按 `docId` 隔离的独立 map 中——与 `ElementResolver`/`RunRef` 完全分开：`clearReadSnapshot` 只清读取快照，`invalidate(docId)`
+    同时清 resolver 与快照。不存源 Markdown、不持游标、无静态全局表。`readDocument` 先完整构造好返回字符串再 `publishReadSnapshot`：
+    响应构造失败沿用旧快照；成功响应（哪怕截到零锚点）替换旧快照且排除与旧 `viewId` 相同。
+  - `CompilerTools.editDocument`（五参数签名与 `expected_generation` 保留；注册工具与 Java 直调同一严格路径）调
+    `PatchEngine.applyFromRead(doc, ops, profile, dryRun, references.readSnapshot(docId), currentGeneration)`。
+    严格模式 `ReadContext` 非 null **即使 `readSnapshot` 为 null 也绝不回退裸 `pN`**。位置解析顺序：
+    ① 缺/空白 `anchor` → `invalid_argument`；② 正则 `[pt](0|[1-9][0-9]*)@[0-9a-f]{16}` 全串不匹配（裸 `p1`、前导零、大写 hex）→ `invalid_ref`；
+    ③ `p`/`t` 前缀与期望类型不符 → `ref_type_mismatch`（**先于**快照存在性与成员判断）；④ 无快照、`documentIdentity != doc.raw()`、
+    快照代次不符或 token 的 viewId 不等于当前快照 viewId → `stale_ref`；⑤ viewId 正确但 token 不在已发布 map（未展示/被截断/伪造编号）→ `invalid_ref`；
+    ⑥ 用 `entry.index()` 到**批前** `Snapshot`（按 `bodyElements` 的 `Paragraph`/`Table` 顺序）取当前位置，`raw()` 与记录 `!=`（`==` 引用比，
+    不按文本/`equals`/`identityHashCode`/paraId）→ `stale_ref`（即使原对象移动后仍存在于别处也拒绝）。计划保存批前活对象，执行期按原对象/`raw()` 求位置，
+    故同批先插段后改/删原目标命中批前对象；`table.set_cell` 另核读时行列（读时越界 `invalid_argument`）、投影可写格非 null（补白/额外列 `invalid_argument`）
+    与当前 `cell.raw() == expectedRaw`（读后删行/换格 `stale_ref`）。
+  - 快照失效矩阵：再次成功 `read_document` 替换（其它句柄不变）；`dry_run=true` 成功、已知预检拒绝（`PatchException`）、读失败、
+    `validate_document`、预览、保存、`create_document` 失败**保留**；正式 `edit_document` 成功（含仅无位置 op）与正式 `fill_template` 成功
+    （含零命中 `placeholdersFilled==0`）**清除**位置快照（不清 generation 与 `RunRef`）；写入期意外 `RuntimeException` **清除**位置快照；
+    成功 `create_document`/`reopen`/`close_docx` 经既有 `references.invalidate(docId)` 钩子释放（无需改 `SessionTools`/`ToolkitToolContext`）。
+    `expected_generation` 传对不能跳过快照与身份校验；句柄不存在 `document_closed` 与显式代次错误 `generation_mismatch` 优先于锚点检查。
+  - **错误码结构化**：`PatchException` 携带 `ToolResultCode code()`（默认旧构造器 `INVALID_ARGUMENT`，`CompilerTools` 用 `e.code()` 组包，
+    **禁止解析中文消息判码**）：缺必填锚点/未知 op/读时坐标越界/普通业务预检/无位置误带非空 `anchor`/回复结构或同批冲突 → `invalid_argument`；
+    裸值/格式错/当前 viewId 未展示 → `invalid_ref`；段表类型错 → `ref_type_mismatch`；无快照/旧读/跨句柄/跨独立 toolkit 同名 `docId` 或身份/代次变 → `stale_ref`。
+    预检失败 `CompilerTools` 返回 `ToolResult.fail(e.code(), msg + "（已拒绝，文档未被修改）")` 且保留快照；执行期 `RuntimeException` 清快照并返回
+    「patch 执行异常（文档可能被部分修改，建议 read_document 核对）」——只在预检拒绝承诺未修改。
+  - **无位置操作**：`insert` 的 `position=start/end`（省略 `position` 为 `end`；显式传 `position=""` 属未知位置报 `invalid_argument` 以防误追加）、
+    `footer.set_page_number`、`header.set_text`、`comment.reply` 可不先读单独执行，省略 `anchor`（null 或 trim 后空白视为省略）；
+    严格入口误带非空 `anchor` 报 `invalid_argument`（提示移除或用 `before/after`）。但正式写入成功后仍清除位置快照。
+  - **底层 Java 位置入口保留**：`MarkdownView.render(Document,int)` 与 `PatchEngine.apply(Document,List<Object>,StyleProfile,boolean)`
+    仍按 `pN/tN` 位置编号单次调用语义工作（`PatchEngine.apply` 对 `p1@hex` 也不剥后缀兜底），调用方自行保证新鲜；严禁把裸 `pN` 传给工具层
+    `editDocument` 或把带 `@` 锚点交给旧入口。调用者迁移顺序：`read_document` 复制完整 token → `dry_run=true`（`planned` 含完整输入锚点）→
+    **中间不重读**，同一不可变 `ops` 以 `dry_run=false` 执行（`changed` 用规范化完整 token，`insert start/end` 不带 anchor 不计位置回执）→ 重读后重新选锚点；
+    `slimWriteResult` 后仍见 `op[i]`/锚点、「未被修改」与重读提示。工具失败后停止说明，下一轮规划再重读，禁止把旧序号拼新 viewId 或自动重放失败批。
+- **edit_document 原子性与范围结构预检**（P2，2026-12-29 首期强化；第二期锚点按上条扩展）：`PatchEngine` 先 preflight
+  全部 op（严格锚点身份与表格格身份/参数合法/find 非空且在文中（非重叠命中非空）/行列在界/表格块仅 end/前序删除的锚点
+  不得复用/`comment.reply` 批注存在且是根批注且过 `validateReplyTarget` 父锚点结构预检），且对 `replace_text`/`tracked.delete`/`tracked.replace`/
   `tracked.set_style` 的**每个非重叠命中区间**调用 core `Paragraph.validateTextRange` 只读预检
   （超链接、图片、域、既有 ins/del 修订标记段落按段保守拒绝即使目标在链接旁；目标带 `rPrChange`、
   越界、拆代理对、跨批注锚点边界或非纯 `w:t` 切片节点也拒绝）。任一可预见失败转抛 `PatchException`
-  （消息含 `op[i]`、锚点与中文原因）且**零写入**，`dry_run=true` 与正式调用共用同一预检；工具层走
-  `INVALID_ARGUMENT` 并附「（已拒绝，文档未被修改）」。前序合法 op（如先 insert 段落后改超链接段）也
-  不会执行。执行期不可预见异常仍按「文档可能被部分修改」上报，**不得**伪装成「未被修改」——
+  （消息含 `op[i]`、锚点与中文原因；结构化 code 见上条）且**零写入**，`dry_run=true` 与正式调用共用同一预检。前序合法 op（如先 insert 段落后改超链接段）也
+  不会执行。执行期不可预见异常按「文档可能被部分修改」上报并清快照，**不得**伪装成「未被修改」——
   `PatchEngineTest#atomicPreflightFailureLeavesDocumentUntouched` 及超链接零写入回归测试锁死。
 - **同锚点改文本独占与非重叠统一匹配**（P2 续，2026-12-29 更新）：`replace_text` 与 `tracked.*`
   （含 `tracked.set_style`）每批 ops 里对同一段落锚点至多一个改文本/格式独占 op（第二个认领者整体拒绝，
-  提示拆两次 `edit_document`；`tracked.insert` 也独占）。但**单个 op 的 `find` 多处命中不再要求模型
+  提示拆两次 `edit_document`，且因第一次正式写入会使读取快照失效，**两次正式写入之间必须重新 `read_document` 并改用新完整锚点**；`tracked.insert` 也独占）。
+  严格模式 `deleted` 已删检查与独占 `claimAnchor` 放在 `requireParagraph` 成功之后执行，避免两个无效裸锚点先撞独占而掩盖 `invalid_ref`；
+  `deleted`/`textClaims`/`planned`/`changed` 统一用 trim 后规范化完整 token，不修改调用方传入的 `List`/`Map`。但**单个 op 的 `find` 多处命中不再要求模型
   拆批**：`replace_text`、`tracked.delete`、`tracked.replace`、`tracked.set_style` 统一对同一份原文
   从左到右精确（大小写敏感）匹配全部**非重叠**区间（`occurrencesOf` 从 `found + find.length()` 继续，
   `aaa` 找 `aa` 只命中 `[0,2)`；替换词含查找词也不二次触发），预检后存数值 `[start,end)`，执行时
@@ -338,7 +383,7 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
   round-trip（`CompilerPipelineTest#markdownViewShowsFooterAsMetadataAndKeepsRoundTrip`）。
 - **header.set_text 页眉写 op**（v4，2026-10-31）：与 `footer.set_page_number` 同型——
   dispatch 不认领锚点、plan 签名无 anchor/snapshot、`changed` 报 `"header"` 字面量，
-  **不占段落锚点**、可与正文 op 同批。`text` 必填非空（trim 后空白即 preflight 拒绝，
+  **不占段落锚点**、可与正文 op 同批（严格入口省略 `anchor`，误带非空报 `invalid_argument`；正式成功仍清位置快照）。`text` 必填非空（trim 后空白即 preflight 拒绝，
   零写入），行内标记复用 `MarkdownParser.parseInline` 全标记集 + `applySpanFormat`
   （逐 span `addRun`，内容语言与正文统一）。**追加语义**：`ensureHeader().addParagraph()`
   向默认 section 页眉追加一段，重复调用追加新段、不替换既有内容（替换语义留 future）；
@@ -374,7 +419,7 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
   （TEXT 类带截断 snippet、PROPERTY 类带 `属性=RUN_PROPERTIES 新[b] 旧[]`），无修订
   **零输出**（零噪声）；round-trip 整行注释剥离；枚举失败防御性只丢观测行（与
   SnapshotBuilder 既有 catch 手法一致）。
-- **comment.add 与批注观测**（v3，2026-10-30）：`comment.add`（`anchor+text+author` 必传）
+- **comment.add 与批注观测**（v3，2026-10-30；第二期 `anchor` 用完整段落锚点）：`comment.add`（`anchor+text+author` 必传，`anchor` 为完整段落锚点）
   委托 core `Paragraph.addComment` 整段范围批注。批注**不改段落文本**，不参与同锚点
   改文本独占（`claimAnchor` 只管 tracked.\*/`replace_text`）——可与 `replace_text` 同批
   作用于同段。comment→paragraph 映射的唯一公共入口是 core `Paragraph.comments()`
@@ -382,19 +427,26 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
   `addComment` 把 `commentRangeStart` 插在段首，同段多条按 XML 出现序读取是**后写先出**
   （LIFO）——断言顺序时注意。新增「作者署名标记」类能力时写读必须同批落地：只有写侧
   op 没有读侧观测，复审会把已正确的文档误报「未达成」（§6.6 同族教训）。
-- **read_document 的批注元数据行**（v3；v6 起带 id 与线程关系）：`MarkdownView` 在被评段落行后输出整行
-  `<!-- 批注 pN #id [作者]: 内容 -->`（每条一行），**标题段落同样输出**（早期标题分支提前 return，
-  把挂在标题上的批注吞掉了——观测盲区已修）。`#id` 是 `comment.reply` 的寻址键；回复批注在 `#id`
-  之后、`[作者]` 之前插 `回复#父id`，父行在前、回复行紧随（回复锚点紧贴父批注 start）。round-trip 由
-  「解析器跳过整行注释」保证（`CompilerPipelineTest#markdownViewShowsCommentAsMetadataAndKeepsRoundTrip`、
-  `#markdownViewShowsReplyThreadWithParentIdAndKeepsRoundTrip`、`#markdownViewShowsCommentOnHeadingParagraph`）。
-- **comment.reply 批注回复 op**（v6，2026-10-31）：按**批注 id** 寻址（`comment_id` = 读侧批注行的 `#N`，
-  容忍前导 `#`），`text`/`author` 必传；与 `footer.set_page_number`/`header.set_text` 同型——**不需要
-  anchor、不占段落锚点、可与正文 op 同批**，也不改正文、不受同锚点改文本独占约束。preflight（零写入）：
-  id 归一化后为空、`Comments.get(id)` 未命中、目标本身是回复（**MVP 只允许一级回复**，拒绝时给出根批注 id）
-  都整体拒绝。执行期调 core `Comments.reply`，`changed` 记 `comment#<id>`。理由：core 早有 reply 能力，只加
-  写侧不补读侧观测，复审会把已写入的回复误判「没回复」（§6.6 同族）。多级回复与表格单元格内批注通道留 future。
-- **fill_template 的重写策略**（P2 收尾，2026-10-30）：跨 run 占位符按 `paragraph.text()`
+- **read_document 的批注元数据行**（v3；v6 起带 id 与线程关系；第二期带完整段锚点）：严格视图 `renderForEdit`（工具 `read_document`）在被评段落行后输出整行
+  `<!-- 批注 pN@viewId #id [作者]: 内容 -->`（旧 Java `MarkdownView.render` 保留 `pN` 裸位置格式）（每条一行），**标题段落同样输出**（早期标题分支提前 return，
+  把挂在标题上的批注吞掉了——观测盲区已修）。`#id` 是 `comment.reply` 的寻址键（不占位置锚点）；回复批注在 `#id`
+  之后、`[作者]` 之前插 `回复#父id`，父行在前、回复行紧随（正文中回复的子 start 紧跟父 start、子 end 与独立引用 run 依次紧跟父引用 run，同为该 `w:p` 直接子节点兄弟，不再嵌套——见 poi-bridge N23）。**`MarkdownView` 只为顶层正文段落输出批注行**，不输出表格单元格内段落的批注观测行（但已知 `comment_id` 的单元格根批注仍可回复）。round-trip 由
+  「解析器跳过整行注释」保证（`CompilerPipelineTest` 既有 round-trip 用例保留 `<!-- pN` 断言并新增严格 `pN@viewId` 断言）。
+- **comment.reply 批注回复 op**（v6；2026-12-29 第二期预检与冲突强化）：按**批注 id** 寻址（`comment_id` = 读侧批注行的 `#N`，
+  兼容 `"3"` 与 `"#3"` 一个前导 `#` 归一化），`text`/`author` 必传；与 `footer.set_page_number`/`header.set_text` 同型——严格入口**省略
+  `anchor`**（误带非空报 `invalid_argument`，`comment_id` 与 `anchor` 分开校验）、不占段落锚点、可与正文 op 同批**，也不改正文、不受同锚点改文本独占约束；正式回复成功同样清除本句柄位置读取快照。`comment_id` 数字只在当前文档内解释。
+  preflight（零写入，`dry_run=true` 与正式共用；消息含 `op[i]`、`#id` 与原因、code `invalid_argument`）：
+  ① `comment_id` 归一化后为空、`Comments.get(id)` 未命中、目标本身是回复（**编译器只支持回复根批注**，拒绝时给出根批注 id）；
+  ② 调 core `doc.comments().validateReplyTarget(rawId)` 校验父锚点结构（缺失/重复/跨段/嵌套/引用 run 混文字或乱序等抛 `UnsupportedFeatureException`，
+  以及纯只读定位包装的 `DocxOperationException` 一并转 `INVALID_ARGUMENT`；拒绝不补父 `paraId`、不建 part、不动正文）；
+  ③ **同批冲突检查**（`planOp` 全规划后、`dryRun` 返回与执行前统一跑，**与操作顺序无关**，legacy `PatchEngine.apply` 与 strict 都生效）：
+  同批 `delete` 目标段含父批注起点，或 `table.set_cell`（纯文本/富文本同规则）目标单元格**已有首段**含父批注起点（`cell.paragraphs()` 只读取，无首段不创建段落），
+  两种顺序均整批 `INVALID_ARGUMENT` 拒绝，消息同时含两个 `op[i]`、`#id`、位置与拆批间重读指引。
+  **允许同批**：同根多回复（`"3"` 与 `"#3"` 可同批回同一根）、异段/异格 `delete` 或 `set_cell`、同格**第二段**父批注的回复（首段不含父起点）、
+  父锚点保留且符合第一期范围规则的 `replace_text` 普通范围替换（执行时再定位父锚点）。
+  执行期调 core `Comments.reply`（`Comments.reply` 本身支持多级回复与单元格段落，编译器层只限制根批注；`read_document` 不观测单元格批注行但已知 `comment_id` 可回），
+  `changed` 记 `comment#<id>`。未知运行期异常不包装成预检失败，走执行期「可能部分修改」分支并清快照。
+- **fill_template 的重写策略**（P2 收尾，2026-10-30；2026-12-29 补快照失效）：模板填充**正式成功（含零命中 `placeholdersFilled==0`）或执行期异常**都清除当前句柄位置读取快照（不清 `RunRef`/不增代次）；`data` 空等预检失败保留快照。跨 run 占位符按 `paragraph.text()`
   合并命中后，重写用「首 run 承载全文、其余 run 清空」——**不要**删光重建单 run：重建要克隆
   样式，而 `Run.font()` 写侧是四槽同写，会把西文字体名写进 eastAsia 槽污染中文。表格模板行
   复制必须走 core `Table.copyRowTo`。缺 key 的占位符**保留原样 + warning**（模型可补数据

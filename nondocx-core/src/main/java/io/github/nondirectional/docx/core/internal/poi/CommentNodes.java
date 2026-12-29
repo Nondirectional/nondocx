@@ -1,6 +1,8 @@
 package io.github.nondirectional.docx.core.internal.poi;
 
 import io.github.nondirectional.docx.core.api.comment.Comment;
+import io.github.nondirectional.docx.core.api.exception.DocxOperationException;
+import io.github.nondirectional.docx.core.api.exception.UnsupportedFeatureException;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -8,6 +10,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import org.apache.poi.xwpf.usermodel.XWPFComment;
 import org.apache.poi.xwpf.usermodel.XWPFComments;
@@ -18,6 +21,9 @@ import org.apache.xmlbeans.XmlObject;
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTBody;
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTMarkupRange;
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 
 /**
  * 内部 API——恕不另行通知即可更改。
@@ -490,6 +496,242 @@ public final class CommentNodes {
     return comment;
   }
 
+  // ---------- 回复父锚点：只读校验与共享定位器 ----------
+
+  private static final String W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  private static final String W14_NS = "http://schemas.microsoft.com/office/word/2010/wordml";
+
+  /**
+   * 内部不可变父锚点定位结果。持有定位到的 DOM 元素引用，后续插入只做兄弟级 {@code insertBefore}（只插入新建节点）， 不移动、不删除这些既有节点，故 DOM
+   * 引用在手术前后均有效；全程以 {@code ==} 比较节点身份，不依赖文本或前缀。
+   */
+  private static final class ParentAnchor {
+    private final Element comment;
+    private final Element start;
+    private final Element referenceRun;
+
+    private ParentAnchor(Element comment, Element start, Element referenceRun) {
+      this.comment = comment;
+      this.start = start;
+      this.referenceRun = referenceRun;
+    }
+  }
+
+  /**
+   * 只读校验指定批注是否可作为回复目标：{@code comments.xml} 条目唯一、正文三锚点各恰好一个且为同一段落直接子节点、 起点终点为空标记、引用在独立 {@code w:r}
+   * 内（仅可选 {@code w:rPr} + 单个引用）、顺序为起点 &lt; 终点 &lt; 引用 run。
+   *
+   * <p>全程只读：不创建部件、不分配 ID、不补父 {@code w14:paraId}、不写作者或 RSID。
+   *
+   * @param document POI 文档(不能为 {@code null})
+   * @param parentId 父批注的 {@code w:id}(不能为 {@code null})
+   * @throws IllegalArgumentException 如果 {@code parentId} 为 {@code null}
+   * @throws NoSuchElementException 如果 {@code comments.xml} 中不存在该 id 的批注条目
+   * @throws UnsupportedFeatureException 如果批注条目重复或正文锚点结构不支持回复
+   */
+  public static void validateReplyTarget(XWPFDocument document, String parentId) {
+    java.util.Objects.requireNonNull(document, "document");
+    locateParentAnchor(document, parentId);
+  }
+
+  /**
+   * 共享父锚点定位器：只读定位并严格校验父批注锚点，供公共只读校验与 {@link #replyToComment} 写入前第一步共同调用。
+   *
+   * <p>只按 W 命名空间 URI 与 {@code w:id} 属性识别元素（{@code getNamespaceURI()}/{@code getLocalName()}/{@code
+   * getAttributeNS()}），不用 {@code XmlCursor.getObject()} 强转类型——手写 DOM 或修复后的文档中部分节点可能是未建模类型。
+   */
+  private static ParentAnchor locateParentAnchor(XWPFDocument document, String parentId) {
+    if (parentId == null) {
+      throw new IllegalArgumentException("parentId 不能为 null");
+    }
+    try {
+      // 1) comments.xml 中 w:comment 且 w:id == parentId 的条目必须唯一；绝不调用 createComments()
+      XWPFComments xcomments = document.getDocComments();
+      List<Element> entries = new ArrayList<>();
+      if (xcomments != null && xcomments.getCtComments() != null) {
+        collectDomByLocalAndId(
+            xcomments.getCtComments().getDomNode(), "comment", parentId, entries);
+      }
+      if (entries.isEmpty()) {
+        throw new NoSuchElementException("找不到 id 为 " + parentId + " 的批注");
+      }
+      if (entries.size() > 1) {
+        throw new UnsupportedFeatureException(
+            "批注 " + parentId + " 在 comments.xml 中存在 " + entries.size() + " 条重复批注条目，结构不支持回复");
+      }
+
+      // 2) 在正文树（含表格单元格内段落）中按 W 命名空间 + w:id 收集起点、终点、引用
+      List<Element> starts = new ArrayList<>();
+      List<Element> ends = new ArrayList<>();
+      List<Element> refs = new ArrayList<>();
+      CTBody body = document.getDocument().getBody();
+      if (body != null) {
+        Node bodyDom = body.getDomNode();
+        collectDomByLocalAndId(bodyDom, "commentRangeStart", parentId, starts);
+        collectDomByLocalAndId(bodyDom, "commentRangeEnd", parentId, ends);
+        collectDomByLocalAndId(bodyDom, "commentReference", parentId, refs);
+      }
+
+      String prefix = "批注 " + parentId + " 的正文锚点不支持回复：";
+      if (starts.size() != 1) {
+        throw new UnsupportedFeatureException(
+            prefix
+                + "commentRangeStart 应恰好 1 个，实际 "
+                + starts.size()
+                + " 个（"
+                + (starts.isEmpty() ? "缺失起点" : "起点重复")
+                + "）");
+      }
+      if (ends.size() != 1) {
+        throw new UnsupportedFeatureException(
+            prefix
+                + "commentRangeEnd 应恰好 1 个，实际 "
+                + ends.size()
+                + " 个（"
+                + (ends.isEmpty() ? "缺失终点" : "终点重复")
+                + "）");
+      }
+      if (refs.size() != 1) {
+        throw new UnsupportedFeatureException(
+            prefix
+                + "commentReference 应恰好 1 个，实际 "
+                + refs.size()
+                + " 个（"
+                + (refs.isEmpty() ? "缺失引用" : "引用重复")
+                + "）");
+      }
+
+      // 3) 直接父节点、空标记纯度、引用 run 纯度检查（DOM 引用身份用 == 比较）
+      Element startDom = starts.get(0);
+      Element endDom = ends.get(0);
+      Element refDom = refs.get(0);
+
+      Node p = startDom.getParentNode();
+      if (!isWElement(p, "p")) {
+        throw new UnsupportedFeatureException(prefix + "commentRangeStart 的直接父节点不是 w:p（可能嵌套或跨级挂载）");
+      }
+      if (endDom.getParentNode() != p) {
+        throw new UnsupportedFeatureException(
+            prefix + "commentRangeEnd 与 commentRangeStart 的直接父节点不是同一个 w:p（跨段或层级不一致）");
+      }
+      if (!isEmptyMarkerDom(startDom)) {
+        throw new UnsupportedFeatureException(prefix + "commentRangeStart 内含有子元素或非空白文本（起点非空标记）");
+      }
+      if (!isEmptyMarkerDom(endDom)) {
+        throw new UnsupportedFeatureException(prefix + "commentRangeEnd 内含有子元素或非空白文本（终点非空标记）");
+      }
+
+      Node refRunDom = refDom.getParentNode();
+      if (!isWElement(refRunDom, "r")) {
+        throw new UnsupportedFeatureException(
+            prefix + "commentReference 的直接父节点不是 w:r（引用未放在独立 run 内）");
+      }
+      if (refRunDom.getParentNode() != p) {
+        throw new UnsupportedFeatureException(
+            prefix + "引用 run 与 commentRangeStart 的直接父节点不是同一个 w:p（跨段或嵌套在其它元素内）");
+      }
+      if (!isPureReferenceRunDom(refRunDom, refDom)) {
+        throw new UnsupportedFeatureException(
+            prefix + "引用 run 内除可选单个 w:rPr 与该引用外还混有其它子元素/文字/嵌套 run（或非首位 rPr）");
+      }
+
+      // 4) 同段直接子节点顺序：start < end < refRun（跨段已在上文 getParentNode() != p 拒绝）
+      int iStart = childNodeIndexOf(p, startDom);
+      int iEnd = childNodeIndexOf(p, endDom);
+      int iRefRun = childNodeIndexOf(p, refRunDom);
+      if (iStart < 0 || iEnd < 0 || iRefRun < 0 || iStart >= iEnd || iEnd >= iRefRun) {
+        throw new UnsupportedFeatureException(
+            prefix + "锚点顺序颠倒（要求起点在终点之前、终点在引用 run 之前，且三者均为同段直接子节点）");
+      }
+
+      return new ParentAnchor(entries.get(0), startDom, (Element) refRunDom);
+    } catch (UnsupportedFeatureException | NoSuchElementException | IllegalArgumentException e) {
+      throw e;
+    } catch (RuntimeException e) {
+      throw new DocxOperationException("校验批注 " + parentId + " 的回复锚点时读取文档结构失败", "批注 " + parentId, e);
+    }
+  }
+
+  /** 在 {@code root} 子树中按 W 命名空间 local-name 与 {@code w:id} 属性精确匹配收集元素（前序遍历，纯只读 DOM）。 */
+  private static void collectDomByLocalAndId(
+      Node root, String local, String id, List<Element> out) {
+    NodeList ch = root.getChildNodes();
+    for (int i = 0; i < ch.getLength(); i++) {
+      Node n = ch.item(i);
+      if (n.getNodeType() != Node.ELEMENT_NODE) {
+        continue;
+      }
+      if (isWElement(n, local) && id.equals(((Element) n).getAttributeNS(W_NS, "id"))) {
+        out.add((Element) n);
+      }
+      collectDomByLocalAndId(n, local, id, out);
+    }
+  }
+
+  private static boolean isWElement(Node node, String local) {
+    return node != null
+        && node.getNodeType() == Node.ELEMENT_NODE
+        && W_NS.equals(node.getNamespaceURI())
+        && local.equals(node.getLocalName());
+  }
+
+  /** XmlBeans DOM 未实现 getTextContent()，文本节点统一用 getNodeValue() 读取。 */
+  private static String textNodeValue(Node textNode) {
+    String v = textNode.getNodeValue();
+    return v == null ? "" : v;
+  }
+
+  private static boolean isEmptyMarkerDom(Node node) {
+    NodeList ch = node.getChildNodes();
+    for (int i = 0; i < ch.getLength(); i++) {
+      Node child = ch.item(i);
+      if (child.getNodeType() == Node.ELEMENT_NODE) {
+        return false;
+      }
+      if (child.getNodeType() == Node.TEXT_NODE && !textNodeValue(child).trim().isEmpty()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isPureReferenceRunDom(Node refRun, Element ref) {
+    boolean rprSeen = false;
+    boolean refSeen = false;
+    NodeList ch = refRun.getChildNodes();
+    for (int i = 0; i < ch.getLength(); i++) {
+      Node child = ch.item(i);
+      if (child.getNodeType() == Node.ELEMENT_NODE) {
+        if (isWElement(child, "rPr")) {
+          if (rprSeen || refSeen) {
+            return false; // rPr 重复或不在首位
+          }
+          rprSeen = true;
+        } else if (isWElement(child, "commentReference")) {
+          if (child != ref || refSeen) {
+            return false; // 混有其它引用或重复引用
+          }
+          refSeen = true;
+        } else {
+          return false; // w:t、w:r、w:drawing 等任何其它子元素
+        }
+      } else if (child.getNodeType() == Node.TEXT_NODE && !textNodeValue(child).trim().isEmpty()) {
+        return false;
+      }
+    }
+    return refSeen && isEmptyMarkerDom(ref);
+  }
+
+  private static int childNodeIndexOf(Node parent, Node target) {
+    NodeList ch = parent.getChildNodes();
+    for (int i = 0; i < ch.getLength(); i++) {
+      if (ch.item(i) == target) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   /**
    * 对一条已有批注回复,返回新建的回复批注。
    *
@@ -516,14 +758,18 @@ public final class CommentNodes {
     java.util.Objects.requireNonNull(author, "author");
     java.util.Objects.requireNonNull(text, "text");
 
+    // 第一步(最先执行)：共享定位器只读校验父锚点。结构不支持时立即拒绝，
+    // 绝不落到补父 paraId、分配 ID、建 part 或写 RSID 之后。
+    ParentAnchor anchor = locateParentAnchor(document, commentIdOf(parent));
+
     BigInteger replyId = nextCommentId(document);
     String replyParaId = CommentExtendedParts.randomHexId();
     String durableId = CommentExtendedParts.randomHexId();
     String dateUtc = CommentExtendedParts.dateUtcNow();
     java.util.Calendar now = java.util.Calendar.getInstance();
 
-    // 父批注 paraId:无则补一个(否则 paraIdParent 链断)
-    String parentParaId = ensureCommentParaId(parent);
+    // 父批注 paraId:无则补一个(否则 paraIdParent 链断；仅在校验通过后才补)
+    String parentParaId = ensureCommentParaId(anchor.comment);
 
     // 1) comments.xml 回复条目
     XWPFComments xcomments = document.getDocComments();
@@ -539,9 +785,8 @@ public final class CommentNodes {
     AuthoringInfra.setParaId(reply.getParagraphs().get(0), replyParaId);
 
     // 2) 正文锚点:父 commentRangeStart 后插新 commentRangeStart;父引用 run 后插新 commentRangeEnd + 引用 run
-    String parentIdStr = commentIdOf(parent);
     String rsid = AuthoringInfra.documentRsid(document); // Document 级单例 RSID(子任务 4)
-    insertReplyAnchors(document, parentIdStr, replyId, rsid);
+    insertReplyAnchors(anchor, replyId, rsid);
 
     // 3) 四 part 追加线程关系(根批注也要在 commentsExtended 里有条目?——docx skill 只在 reply 时给子条目
     //    标 paraIdParent;父批注若无 commentsExtended 条目,Word 仍能按 paraIdParent 显示线程。故只追加回复条目)
@@ -554,230 +799,57 @@ public final class CommentNodes {
   }
 
   /**
-   * 在正文里插回复批注的锚点:父批注 {@code commentRangeStart(id=parentId)} 后插新 {@code
-   * commentRangeStart(id=replyId)}; 父批注引用 run(含 {@code commentReference(id=parentId)}) 后插新 {@code
-   * commentRangeEnd(id=replyId)} + 引用 run。
+   * 在正文里插回复批注的锚点(写为与父锚点同级的段落直接子节点):子 {@code commentRangeStart} 紧跟父起点;子 {@code commentRangeEnd}
+   * 与独立子引用 {@code w:r} 依次紧跟父引用 run。
    *
-   * <p>用 XmlCursor 扫 body 定位父锚点。父锚点位置参考 docx skill {@code reply_to_comment}:回复范围紧跟父范围、几乎重合。
+   * <p>用命名空间感知的 DOM {@code insertBefore} 插入全新节点：只往父段落下挂新兄弟、不移动或删除任何既有节点， 因此不会触发既有 {@code
+   * CTR}/{@code XWPFRun} 断连，也无需重建段落或全量刷新 POI run 缓存。子引用 {@code w:commentReference} 只在新建的 {@code
+   * w:r} 内创建，{@code w:rsidR} 标在该引用 run 上。
    */
-  private static void insertReplyAnchors(
-      XWPFDocument document, String parentIdStr, BigInteger replyId, String rsid) {
-    CTBody body = document.getDocument().getBody();
-    if (body == null) {
-      return;
+  private static void insertReplyAnchors(ParentAnchor anchor, BigInteger replyId, String rsid) {
+    Node p = anchor.start.getParentNode();
+    org.w3c.dom.Document owner = p.getOwnerDocument();
+    String idValue = replyId.toString();
+
+    // 1) 子 start 紧跟父 start(在父 start 原下一个兄弟之前)
+    Element childStart = owner.createElementNS(W_NS, "w:commentRangeStart");
+    childStart.setAttributeNS(W_NS, "w:id", idValue);
+    p.insertBefore(childStart, anchor.start.getNextSibling());
+
+    // 2) 子 end 紧跟父引用 run；子引用 run 紧跟子 end
+    Element childEnd = owner.createElementNS(W_NS, "w:commentRangeEnd");
+    childEnd.setAttributeNS(W_NS, "w:id", idValue);
+    Element childRefRun = owner.createElementNS(W_NS, "w:r");
+    if (rsid != null) {
+      childRefRun.setAttributeNS(W_NS, "w:rsidR", rsid);
     }
-    XmlCursor cur = body.newCursor();
-    try {
-      if (!cur.toFirstChild()) {
-        return;
-      }
-      // 第一遍:定位父 commentRangeStart,在其后插新 commentRangeStart
-      boolean[] insertedStart = {false};
-      do {
-        if ("commentRangeStart".equals(localOf(cur))) {
-          if (parentIdStr.equals(readWAttribute(cur, "id"))) {
-            // 在 cursor(父 start)后插新 start。moveXml/end 不可用(会动现有节点),用 beginElement 新建
-            cur.push();
-            cur.toEndToken(); // 父 start 是自闭合/空元素,toEndToken 到其末尾
-            cur.beginElement(
-                javax.xml.namespace.QName.valueOf(
-                    "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}commentRangeStart"));
-            cur.insertAttributeWithValue(
-                javax.xml.namespace.QName.valueOf(
-                    "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id"),
-                replyId.toString());
-            cur.pop();
-            insertedStart[0] = true;
-            break;
-          }
+    Element childRef = owner.createElementNS(W_NS, "w:commentReference");
+    childRef.setAttributeNS(W_NS, "w:id", idValue);
+    childRefRun.appendChild(childRef);
+
+    Node afterRefRun = anchor.referenceRun.getNextSibling();
+    p.insertBefore(childEnd, afterRefRun);
+    p.insertBefore(childRefRun, childEnd.getNextSibling());
+  }
+
+  /** 返回父批注 DOM 首段的 {@code w14:paraId}；无则补一个并返回（仅在校验通过后调用，否则 paraIdParent 链断）。 */
+  private static String ensureCommentParaId(Element commentDom) {
+    NodeList ch = commentDom.getChildNodes();
+    for (int i = 0; i < ch.getLength(); i++) {
+      Node child = ch.item(i);
+      if (isWElement(child, "p")) {
+        Element pEl = (Element) child;
+        String existing = pEl.getAttributeNS(W14_NS, "paraId");
+        if (existing != null && !existing.isEmpty()) {
+          return existing;
         }
-        cur.push();
-        descendForCommentRangeStart(cur, parentIdStr, replyId, insertedStart);
-        cur.pop();
-      } while (cur.toNextSibling() && !insertedStart[0]);
-    } finally {
-      cur.dispose();
-    }
-
-    // 第二遍:定位父 commentReference 所在 run,在其后插新 commentRangeEnd + 引用 run
-    cur = body.newCursor();
-    try {
-      if (!cur.toFirstChild()) {
-        return;
+        String newParaId = AuthoringInfra.newParaId();
+        pEl.setAttributeNS(W14_NS, "w14:paraId", newParaId);
+        return newParaId;
       }
-      boolean[] insertedEnd = {false};
-      do {
-        if (containsCommentReference(cur, parentIdStr)) {
-          // 找到父引用 run,在其后插 commentRangeEnd + 引用 run
-          cur.push();
-          cur.toEndToken(); // 到 run 末尾
-          // 先插 commentRangeEnd
-          cur.beginElement(
-              javax.xml.namespace.QName.valueOf(
-                  "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}commentRangeEnd"));
-          cur.insertAttributeWithValue(
-              javax.xml.namespace.QName.valueOf(
-                  "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id"),
-              replyId.toString());
-          cur.toNextSibling(); // 移过刚插的 commentRangeEnd
-          // 再插引用 run(<w:r><w:commentReference id=../></w:r>)
-          cur.beginElement(
-              javax.xml.namespace.QName.valueOf(
-                  "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}r"));
-          // cursor 在新 r 的 START:标 Document 级 RSID(子任务 4,与 addComment 路径的引用 run 对称)
-          stampRsidOnCursor(cur, rsid);
-          cur.toFirstChild(); // 进入 r 内
-          cur.beginElement(
-              javax.xml.namespace.QName.valueOf(
-                  "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}commentReference"));
-          cur.insertAttributeWithValue(
-              javax.xml.namespace.QName.valueOf(
-                  "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id"),
-              replyId.toString());
-          cur.pop();
-          insertedEnd[0] = true;
-          break;
-        }
-        cur.push();
-        descendForCommentReference(cur, parentIdStr, replyId, insertedEnd, rsid);
-        cur.pop();
-      } while (cur.toNextSibling() && !insertedEnd[0]);
-    } finally {
-      cur.dispose();
     }
-  }
-
-  /** 深度优先在子树里找父 commentRangeStart,找到则在其后插新 commentRangeStart。 */
-  private static void descendForCommentRangeStart(
-      XmlCursor cur, String parentIdStr, BigInteger replyId, boolean[] inserted) {
-    if (inserted[0] || !cur.toFirstChild()) {
-      return;
-    }
-    do {
-      if ("commentRangeStart".equals(localOf(cur))
-          && parentIdStr.equals(readWAttribute(cur, "id"))) {
-        cur.push();
-        cur.toEndToken();
-        cur.beginElement(
-            javax.xml.namespace.QName.valueOf(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}commentRangeStart"));
-        cur.insertAttributeWithValue(
-            javax.xml.namespace.QName.valueOf(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id"),
-            replyId.toString());
-        cur.pop();
-        inserted[0] = true;
-        return;
-      }
-      cur.push();
-      descendForCommentRangeStart(cur, parentIdStr, replyId, inserted);
-      cur.pop();
-    } while (cur.toNextSibling() && !inserted[0]);
-  }
-
-  /** 深度优先在子树里找父 commentReference 所在 run,找到则在其后插新 commentRangeEnd + 引用 run。 */
-  private static void descendForCommentReference(
-      XmlCursor cur, String parentIdStr, BigInteger replyId, boolean[] inserted, String rsid) {
-    if (inserted[0] || !cur.toFirstChild()) {
-      return;
-    }
-    do {
-      if (containsCommentReference(cur, parentIdStr)) {
-        cur.push();
-        cur.toEndToken();
-        cur.beginElement(
-            javax.xml.namespace.QName.valueOf(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}commentRangeEnd"));
-        cur.insertAttributeWithValue(
-            javax.xml.namespace.QName.valueOf(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id"),
-            replyId.toString());
-        cur.toNextSibling();
-        cur.beginElement(
-            javax.xml.namespace.QName.valueOf(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}r"));
-        // cursor 在新 r 的 START:标 Document 级 RSID(子任务 4)
-        stampRsidOnCursor(cur, rsid);
-        cur.toFirstChild();
-        cur.beginElement(
-            javax.xml.namespace.QName.valueOf(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}commentReference"));
-        cur.insertAttributeWithValue(
-            javax.xml.namespace.QName.valueOf(
-                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id"),
-            replyId.toString());
-        cur.pop();
-        inserted[0] = true;
-        return;
-      }
-      cur.push();
-      descendForCommentReference(cur, parentIdStr, replyId, inserted, rsid);
-      cur.pop();
-    } while (cur.toNextSibling() && !inserted[0]);
-  }
-
-  /** cursor 指向的元素是否为 {@code r}(run)且其内含 {@code commentReference(id=parentIdStr)}。 */
-  private static boolean containsCommentReference(XmlCursor cur, String parentIdStr) {
-    if (!"r".equals(localOf(cur))) {
-      return false;
-    }
-    cur.push();
-    try {
-      if (!cur.toFirstChild()) {
-        return false;
-      }
-      do {
-        if ("commentReference".equals(localOf(cur))
-            && parentIdStr.equals(readWAttribute(cur, "id"))) {
-          return true;
-        }
-      } while (cur.toNextSibling());
-      return false;
-    } finally {
-      cur.pop();
-    }
-  }
-
-  /**
-   * cursor 指向某元素 START 时,给该元素标 {@code w:rsidR} 属性(子任务 4:reply 路径的引用 run 标 RSID)。 防御式:设失败不抛。w 命名空间
-   * URI 与 {@link #readWAttribute} 同源。
-   */
-  private static void stampRsidOnCursor(XmlCursor cur, String rsid) {
-    try {
-      cur.insertAttributeWithValue(
-          javax.xml.namespace.QName.valueOf(
-              "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}rsidR"),
-          rsid);
-    } catch (RuntimeException e) {
-      // RSID 设失败不阻断(reply 锚点已建好,批注正文完整;prd R5 防御式)
-    }
-  }
-
-  /** cursor 当前元素的 local name;cursor 在 END_TOKEN 时返回父元素的(回退一格)。 */
-  private static String localOf(XmlCursor cur) {
-    org.apache.xmlbeans.XmlCursor.TokenType t = cur.currentTokenType();
-    if (t.isStart()) {
-      return cur.getName() == null ? "" : cur.getName().getLocalPart();
-    }
-    return "";
-  }
-
-  /**
-   * 返回批注内首段的 w14:paraId;无则补一个并返回(否则 paraIdParent 链断)。
-   *
-   * <p>paraId 生成/设值收敛到 {@link AuthoringInfra}(子任务 4),不再用本类的私有副本。
-   */
-  private static String ensureCommentParaId(XWPFComment c) {
-    String existing = paraIdOfComment(c);
-    if (existing != null) {
-      return existing;
-    }
-    // 补一个
-    String newParaId = AuthoringInfra.newParaId();
-    if (!c.getParagraphs().isEmpty()) {
-      AuthoringInfra.setParaId(c.getParagraphs().get(0), newParaId);
-    }
-    return newParaId;
+    // 批注内无首段（极端旧文档）：仍返回一个 paraId 保持旧行为不中断
+    return AuthoringInfra.newParaId();
   }
 
   // ---------- 线程读侧解析(reply-threads) ----------

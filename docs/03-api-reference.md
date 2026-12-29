@@ -12,19 +12,29 @@
 
 ## 入口：`Docx`（静态工厂）
 
-获取 `Document` 的唯一入口。无状态。
+创建或打开 `Document` 的静态入口。无状态。
 
 | 方法 | 说明 |
 |---|---|
 | `Docx.open(Path/File/InputStream)` 👁 | 打开现有 docx；流会被完全缓冲且不关闭 |
 | `Docx.create()` 👁 | 创建空文档 |
+| `Docx.compare(oldPath, newPath)` / `Docx.compare(oldPath, newPath, author)` | 比较两份 docx，返回一份新的带修订 `Document`（以旧文档为基线，两个输入文件不变；默认作者 `Docx.DEFAULT_COMPARE_AUTHOR`） |
+
+`Docx.compare` 规则与边界：
+
+- 只比较**新版正文纯文本段落**（LCS 对齐后重放修订）；旧表格保留在原相对位置、未修改段落保留；含超链接 / 图片 / field / 多样式混排等复杂段落跳过并保留旧段落；单一样式段落保留粗体/斜体/下划线/字体/字号/颜色六种 run 级属性（不比较纯样式变化），不写段落标记修订。
+- **连续新增保持新版顺序**：同一差异区间新增的多个段落（段首、中间、表格之后或文末）按新版从左到右顺序生成 `<w:ins>`；受支持空段占一个新增段位置但只写空 `<w:p>`、不写空文字 `w:ins`；被跳过的复杂新增段不占插入位置。
+- **接受与拒绝**：对同一份 compare 输出分别用独立副本 `acceptAll()`/`rejectAll()` 后保存重开：接受得到新版顺序的正文；**拒绝新增文字修订后保留空段**（修订只包文字，不做段落标记修订，也不自动删空段，如 `前,后` → `前,甲,乙,后` 拒绝后为 `["前","","","后"]`，无本次待处理修订）。不比较页眉页脚、批注、图片或分节。
 
 ```java
 try (Document doc = Docx.open(Path.of("a.docx"))) { ... }
 Document fresh = Docx.create();
+try (Document diff = Docx.compare(oldPath, newPath, "审阅者")) {
+    diff.save(outPath);
+}
 ```
 
-异常：`DocxIOException`（读失败）/ `DocxFormatException`（不是有效 docx）。详见 [08 异常](./08-exceptions-and-raw.md)。
+异常：`DocxIOException`（读失败）/ `DocxFormatException`（不是有效 docx）。详见 [08 异常](./08-exceptions-and-raw.md)。比较细节见 [05 · 修订创作](./05-tracked-changes/04-authoring.md)。
 
 ---
 
@@ -273,18 +283,26 @@ pieces.get(0).bold();
 
 ## `Comments` / `Comment`（批注）
 
-入口 `doc.comments()`（只读门面）+ `paragraph.addComment(...)`（创作）。完整 API 与语义见 [06 教程](./06-comments/README.md)，下面只给入口速记。
+入口 `doc.comments()`（批注门面，含回复/校验）+ `paragraph.addComment(...)`（创作）。完整 API 与语义见 [06 教程](./06-comments/README.md)，下面只给入口速记。
 
 | 方法 | 类别 |
 |---|---|
-| `doc.comments().list()` / `get(id)` 👁 | 只读枚举（body 顺序）/ 按 id 命中 |
-| `doc.comments().reply(parentId, author, text)` ✏️ | 回复（形成线程），返回 `Comment` |
+| `doc.comments().list()` / `get(id)` 👁 | 只读枚举（body 顺序）/ 按 id 命中（对历史坏锚点文档容错） |
+| `doc.comments().validateReplyTarget(parentId)` 👁 | 只读校验回复父锚点结构（与 `reply` 共用定位器）；不建部件、不补父 `paraId`、零副作用 |
+| `doc.comments().reply(parentId, author, text)` ✏️ | 回复根批注或子批注（Java 支持多级回复），返回 `Comment`；正文写为同段直接子节点兄弟锚点，前置校验失败零副作用 |
 | `paragraph.addComment(author, text)` ✏️ | 创作（整段范围），返回 `Comment` |
 | `paragraph.comments()` 👁 | 锚定在本段的批注（与 `addComment` 读写对称） |
 | `comment.id()` / `author()` / `text()` 👁 | 基础元数据（id 跨会话稳定） |
 | `comment.date()` / `initials()` 👁 | 时间 / 缩写（可能 null / 空串） |
-| `comment.parentId()` 👁 | `Optional<String>`，回复批注指向父 id |
+| `comment.parentId()` 👁 | `Optional<String>`，回复批注指向直接父 id |
 | `comment.paraId()` 👁 | 线程 key（可能 null） |
+
+`reply` 与 `validateReplyTarget` 契约：
+
+- **正文锚点结构**：支持正文段落与表格单元格内段落。父条目在 `comments.xml` 唯一；正文起点、终点、`w:commentReference` 各恰好一个，均为同一 `w:p` 直接子节点（起点/终点无嵌套子元素，引用位于独立 `w:r` 内且该 `w:r` 仅含可选 `w:rPr` 与单个 `w:commentReference`，不夹文字/图形/嵌套 run），顺序 `start → end → refRun`。新回复的子 `commentRangeStart` 紧跟父 start，子 `commentRangeEnd` 与新建独立引用 `w:r` 依次紧跟父引用 run，均为同级兄弟（不嵌套、不重建整段、不统一塞段尾）。
+- **异常矩阵**：`parentId == null`（及 `author` null/空白、`text` null）→ `IllegalArgumentException`；`comments.xml` 中无该 `parentId` → `java.util.NoSuchElementException`；批注存在但父锚点结构不满足上述要求（缺失/重复/跨段/顺序颠倒/引用 run 混入文字或嵌套/第一期旧嵌套结构）→ `UnsupportedFeatureException`（中文消息含批注 ID 与结构原因）。
+- **零副作用与只读边界**：校验或回复因父锚点不合格而失败时，正文 XML、父批注属性（原本缺 `w14:paraId` 也不补）、批注条目数、part 与关系、同文档此前未保存的改动全部不变。只有成功回复流程在结构校验通过后才补缺失的父 `paraId` 并追加四扩展 part。历史坏文档打开后 `list()`/`get(id)` 仍容错读取，不自动迁移存量 XML。
+- **Java 多级回复顺序**：A 先收 B 再收 C、随后 B 收 D 时，起点在段内出现顺序为 `A,C,B,D`，终点与引用按同序成对；直接父子关系（`B→A`、`C→A`、`D→B`）由 `commentsExtended.xml` 的 `paraIdParent` 表达。「只可回复根批注」只是编译器 `comment.reply` op 的限制，Java API 不受此限。
 
 ---
 

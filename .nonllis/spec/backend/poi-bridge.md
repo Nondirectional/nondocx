@@ -650,13 +650,20 @@ try (OutputStream os = part.getOutputStream()) { ... 写完整 DOM ... }
 
 `CommentNodes.ThreadResolver` 内部类在 `collect` 入口建三张映射(paraId→parentParaId、paraId→commentId、commentId→paraId),产出时 join 注入 `Comment(c, paraId, parentId)`。**防御式**:无 commentsExtended/paraId 缺失/join 失败时,parentId 为 null(根批注语义),不抛——畸形/旧文档不破坏读侧。
 
-**paraId/durableId 生成**:8 位大写 hex 随机,范围 `[1, 0x7FFFFFFE]`(OOXML 约束必须 < 0x7FFFFFFF,对照 docx skill `_generate_hex_id`)。authoring 产出的批注无 paraId(`XWPFComment.createParagraph` 不写),reply 时若父批注无 paraId 要补一个(否则 paraIdParent 链断)。dateUtc 用 ISO-8601 UTC(`2026-07-07T12:34:56Z`),注入 commentsExtensible 的 `w16du:dateUtc`。
+**paraId/durableId 生成**:8 位大写 hex 随机,范围 `[1, 0x7FFFFFFE]`(OOXML 约束必须 < 0x7FFFFFFF,对照 docx skill `_generate_hex_id`)。authoring 产出的批注由 `AuthoringInfra.setParaId` 补 paraId(部分旧式入口产出无 paraId);**reply 时若父批注无 paraId,只在父锚点结构校验通过后的成功路径补一个**(否则 paraIdParent 链断);`validateReplyTarget` 与任何失败拒绝路径**绝不补父 paraId**。dateUtc 用 ISO-8601 UTC 格式,注入 commentsExtensible 的 `w16du:dateUtc`。
 
-**回复的正文锚点位置**(对照 docx skill `reply_to_comment`):在父批注 `commentRangeStart` 后插新 `commentRangeStart`;在父批注引用 run(含 `commentReference`)后插新 `commentRangeEnd` + 引用 run。用 XmlCursor 定位父锚点(N22 的定位脏活同型,但基准是「父批注锚点」而非「段首」)。回复范围紧贴父范围、几乎重合。
+**回复的正文锚点位置与结构校验(2026-12-29 第二期修正,取代旧 `XmlCursor` 定位写法)**:
+- **公共只读入口**:`Comments.validateReplyTarget(String parentId)`(POI-free 签名),与 `Comments.reply` 写入前第一步共用 `CommentNodes` 内部定位器 `locateParentAnchor(XWPFDocument, String)`(`replyToComment` 在分配 ID、建批注条目/扩展 part、补父 paraId、写 RSID **之前**调用)。`Comments.reply` 前置的 `get(parentId)` 仅走只读 `collect` 维持原 `NoSuchElementException` 消息,不改文档。
+- **异常矩阵**: `parentId == null` → `IllegalArgumentException`(用 `internal.util.Objects.requireNonNull`,非 NPE);`comments.xml` 不存在或其中无该 `w:id` 条目 → `java.util.NoSuchElementException`(绝不调 `createComments()`);条目重复(>1)或正文锚点结构不合格 → `UnsupportedFeatureException`(消息含批注 id 与具体结构原因);定位中未知底层只读异常包装为 `DocxOperationException`(`cause` 保留)。**不要**只靠 `Comments.get`/`list` 判断可回复:它们走 `collect` 容错合并孤儿批注且去重,会掩盖结构损坏。
+- **父锚点合格结构(命名空间感知 DOM)**:按 `getNamespaceURI()` 为 W 命名空间 URI 且 `getLocalName()` 匹配 + `getAttributeNS(W_NS, "id")` 查,不用前缀字符串判断;在 `comments.xml` 遍历 `getCtComments().getDomNode()`、正文遍历 `document.getDocument().getBody().getDomNode()`(含表格单元格 `w:p`)。要求:正文 `commentRangeStart`/`commentRangeEnd`/`commentReference` **各恰好 1 个**;start/end 的 `getParentNode()` 为**同一个 `w:p`**(`==` 引用比较)且无子元素/非空白文本;`commentReference` 的直接父元素为独立 `w:r` 且该 `w:r` 的 `getParentNode()` 也是同一个 `w:p`,其 `w:r` 子元素仅为可选单个 `w:rPr`(须在首位)+ 该单个 `commentReference`(不夹文字/图形/嵌套 run,引用元素本身无子元素);同段直接子节点下标满足 `start < end < refRun`(三者之间可有正文或其它合法批注)。支持正文与单元格段落;**核心允许多级回复**(回复批注也可作父),「只回根批注」只在 toolkit 编译器层限制。
+- **同段直接子节点兄弟写入(DOM `insertBefore`,不用 `beginElement`)**:对同一 `w:p` 的 DOM `Element` 用 `createElementNS(W_NS, "w:...")` + `setAttributeNS(W_NS, "w:id", ...)` 创建新节点:子 `commentRangeStart` 用 `p.insertBefore(childStart, parentStart.getNextSibling())` 紧跟父 start;子 `commentRangeEnd` 与新独立引用 `w:r`(内仅 `w:commentReference`,run 上写 `w:rsidR`)依次插到 `parentRefRun.getNextSibling()` 之前(即 `父 ref run → 子 end → 子 ref run`)。**只插新节点、不移动不删除任何既有节点**,故既有 `CTR`/`XWPFRun` 不断连、不重建整段、不调全段 `refreshIfDisconnected`,序列化后 `CTP.validate()` 为 true。按此紧邻规则,A 先收 B 再收 C、随后 B 收 D 时段内 start 顺序为 `A,C,B,D`,end/引用 run 同序成对;`paraIdParent` 指向**直接父批注**首段 paraId。不可统一 append 到段尾(会落到后续无关结构之外或乱序)。
+- **XmlBeans DOM 两个实测坑**:在 XmlBeans 生成的 DOM(`DomImpl`/`ElementXobj`)上做结构检查,**不要**用 `XmlCursor.getObject()` 强转 CT 类型(非类型化 DOM 节点会抛 `ClassCastException`),也**不要**调 `Node.getTextContent()`(XmlBeans DOM 未实现,抛 `DomLevel3NotImplemented`);读文本节点值用 `getNodeValue()`。
 
 **Comment holding-wrapper 扩展**:POI 委托(`XWPFComment`)不提供 paraId/parentId,故新增 `Comment(delegate, paraId, parentId)` 构造,既有单参构造保留(read 兼容,paraId/parentId=null)。**paraId/parentId 不纳入 equals/hashCode**——保 read 子任务的 round-trip 五字段相等性契约。`parentId()` 返回 `Optional<String>`(根批注 empty),`paraId()` 返回可空 String(与 `date()` 同型)。
 
-**与 Rule 1 的关系(无偏离)**: 四 part 自维护脏活全收进 `internal/poi/CommentExtendedParts`(新建)+ `CommentNodes.replyToComment`,对外 `Comments.reply`/`Comment.parentId`/`paraId` POI-free。回归:`CommentsReplyThreadsTest` 8 用例(reply 读回 + round-trip 线程 + 四 part 幂等 + 多级链 + 参数校验 + 兼容性 + 结构断言);全量 321 tests green。
+**与 Rule 1 的关系(无偏离)**: 四 part 自维护脏活全收进 `internal/poi/CommentExtendedParts` + `CommentNodes.replyToComment`,对外 `Comments.reply`/`validateReplyTarget`/`Comment.parentId`/`paraId` 均 POI-free。回归(reply-threads 子任务当时口径):`CommentsReplyThreadsTest` 8 用例、全量 321 tests green。
+
+**第二期根因、最小预防与回归(2026-12-29)**:第一期回复用 `cur.toEndToken()` 后 `beginElement(...)`——`toEndToken()` **仍在元素内部**(空标记 `<w:commentRangeStart/>` 的 END token 也在其内部),于是子 start 嵌进父 start、子 end 嵌进父引用 `w:r`、子引用 `w:r` 又嵌进子 end;且写入前不做父锚点结构校验,遇到坏锚点静默写出半截或嵌套锚点。最小预防:① 所有回复写入强制先过共享 `locateParentAnchor` 再写任何属性/part;② 兄弟插入只用「对新节点 `insertBefore` 到同级锚点之后」并断言 `getParentNode()` 引用身份与兄弟下标(测试禁用 `xmlText()` 字符串包含判断层级,必须用命名空间 DOM);③ 兼容历史存量:打开/读取**绝不**迁移旧 XML,`list()`/`get()` 仍容错可读,仅对写回复拒绝。另实测 `CommentsReplyThreadsTest` 43 项、core 全量 432 项(JDK 21/11 verify 全绿),覆盖 `A,C,B,D` 多级邻接、`paraIdParent`/`commentsIds`/`commentsExtensible`/`people`/RSID/幂等、零副作用拒绝(含父无 paraId 不补、无 `commentsExtended` 不建、未保存改动不变)与多回复后 `replaceRange` 保留零宽引用 run。客户端注意:LibreOffice 能打开且渲染正文正常,但 LO 导出 DOCX 会丢 `commentsExtended` 等线程扩展部件(压平线程),勿用 LO 另存往返作为线程保持证据。
 
 **范围**: 回复 + 线程(commentsExtended 四 part 全做)。**不**含:people.xml/RSID(子任务 4)、resolve/done 状态 API、删除回复、跨段批注回复。toolkit/example 扩展留 `comments-docs-spec` 子任务。
 
@@ -670,7 +677,7 @@ comments-infrastructure 子任务补齐批注的**现代 Word 兼容元数据**:
 - **Document 级单例(design §5)**:RSID 持久化在 settings.xml 的 `<w:rsidRoot>`——`documentRsid(doc)` 首次调用生成并注册,后续读回。故 `save→reopen` 后仍是同一个 RSID,同一文档多次创作的节点标同一个 RSID(Word「同一编辑会话」语义);不同文档概率上不同。这避免了 `Document` API 层持 RSID 字段(RSID 状态留在 settings.xml,真正的「文档级」)。
 - **`<w:rsids>` 的 schema 位置**:rsids 应在 compat 之后,但 Word 宽容,追加到 settings 末尾也接受。本实现不严格排 schema 顺序。
 
-**3. XmlCursor 的 `beginElement` 停在 END,不是 START(实现期踩的关键坑)。** 往 settings.xml 建嵌套结构(`<w:rsids>` 内含 `<w:rsidRoot>` + `<w:rsid>`)时,`beginElement(QName)` 的语义是「在当前位置之前插入新元素,cursor 移到**新元素的 END**」(实测确认,非直觉的 START)。因此建嵌套子的正确导航是:cursor 在容器 END → `beginElement(child)` 插子(cursor 在 child END)→ 设属性 → **`toNextToken`** 从 child END 移到容器 END → `beginElement(nextChild)` 插第二个子。**误用 `toParent`/`toEndToken` 会插错层级**(`toParent` 从元素 END 回到自身 START 而非父元素,导致子嵌进子)。`insertElement`(在当前之前插、cursor 不动)与 `beginElement`(插并移到 END)语义不同,选用要看是否需要继续操作新节点。凡是要用 XmlCursor 建嵌套结构的场景,都要记住 `beginElement` 后 cursor 在 END。
+**3. XmlCursor 的 `beginElement` 停在 END,不是 START(实现期踩的关键坑)。** 往 settings.xml 建嵌套结构(`<w:rsids>` 内含 `<w:rsidRoot>` + `<w:rsid>`)时,`beginElement(QName)` 的语义是「在当前位置之前插入新元素,cursor 移到**新元素的 END**」(实测确认,非直觉的 START)。因此建嵌套子的正确导航是:cursor 在容器 END → `beginElement(child)` 插子(cursor 在 child END)→ 设属性 → **`toNextToken`** 从 child END 移到容器 END → `beginElement(nextChild)` 插第二个子。**误用 `toParent`/`toEndToken` 会插错层级**(`toParent` 从元素 END 回到自身 START 而非父元素,导致子嵌进子)。`insertElement`(在当前之前插、cursor 不动)与 `beginElement`(插并移到 END)语义不同,选用要看是否需要继续操作新节点。凡是要用 XmlCursor 建嵌套结构的场景,都要记住 `beginElement` 后 cursor 在 END。**交叉警示(第二期回复嵌套根因)**:`toEndToken()` 同样**留在当前元素内部**(空元素也如此),在 `toEndToken()` 后直接 `beginElement` 会把新元素插进当前元素**里面**当子节点,而不是同级兄弟——批注回复曾因此整族嵌套错误(见 N23)。写同级兄弟节点禁止「`toEndToken()` 后直接 `beginElement`」;只插新兄弟节点时优先用命名空间 DOM `insertBefore`(N23 现行回复做法)或 N26 验证过的 `insertElement` + 副本游标 `toPrevSibling()`,并断言父节点 `==` 与兄弟下标。
 
 **paraId 收敛(无新机制)。** reply-threads 子任务已把 `setParagraphParaId`(CommentNodes 私有)用在 reply 路径;本子任务把它提升到 `AuthoringInfra.setParaId`(public),addComment 路径也调用,CommentNodes 删掉私有副本。paraId 不查重(prd Q2:8 位 hex 空间大,冲突可忽略)。paraId/RSID 是**属性**非子元素,故既有 `CommentsAuthoringTest` 的子元素顺序断言(`commentRangeStart, r, commentRangeEnd, r`)不受影响——实现期验证证实。
 
@@ -714,7 +721,7 @@ move-pair-live-crash 子任务(TODO #009,docs/11 §6.14)修复 tracked 手术后
 - **按段保守拒绝**（即使目标在超链接旁）：含 `w:hyperlink`、图片 drawing/pict、域（fldChar/instrText/fldSimple）、SDT、既有 `w:ins`/`w:del`/`moveFrom`/`moveTo` 修订标记或其它非白名单 CTP 直接子节点的段落，以及 `getIRuns()` 含非直接子 `<w:r>` 包装或 `XWPFHyperlinkRun`/`XWPFSDT` 的情况，均抛 `UnsupportedFeatureException`。
 - **按段普通 run 纯度限制（先于区间相交判断）**：段落中任何非零宽批注引用 run 的普通 `<w:r>` 只要含 `rPr`/`t` 以外子节点（如 `w:tab`、`w:br`）即抛 `UnsupportedFeatureException`（即使该 run 不在目标区间内也保守按段拒绝，零写入）。
 - **按目标区间拒绝**：命中带 `rPrChange` 的 run（非目标区间的 `rPrChange` run 不复制也不拒绝，保留原修订），或目标区间跨越 `commentRangeStart`/`commentRangeEnd` 内部锚点（`start < markerOffset < end`）。
-- **整段批注可组合**：`commentRangeStart`/`commentRangeEnd` 白名单放行；含 `commentReference` 且无 `w:t`/`delText` 的 run 作为**零宽结构**原样保留（不进文本映射、不删除、不复制进片段；如历史 reply 嵌套结构使其在 `text()` 贡献非零字符，`text() == joined` 闸门会兜底拒绝）。新节点插在被消费 run 位置而非段末，故自然留在 `commentRangeEnd` 之内。
+- **整段批注可组合**：`commentRangeStart`/`commentRangeEnd` 白名单放行；含 `commentReference` 且无 `w:t`/`delText` 的 run 作为**零宽结构**原样保留（不进文本映射、不删除、不复制进片段；如历史 reply 嵌套结构使其在 `text()` 贡献非零字符，`text() == joined` 闸门会兜底拒绝）。新节点插在被消费 run 位置而非段末，故自然留在 `commentRangeEnd` 之内。第二期修复后的新回复引用 run 为同段 `w:p` 直接子级独立 `<w:r>`（天然零宽、与父引用 run 兄弟并列），连续多回复后及 `comment.reply` 与同段正文内普通 `replace_text` 同批（父锚点保留且不跨标记边界）均验证引用 run 数量不变、范围替换正常；同批含破坏父起点的 `delete`/`table.set_cell` 由 compiler 预检拒绝（见 `agent-single.md`）。
 
 ##### 3. POI / XmlBeans 三个关键技法（勿退回旧写法）
 
@@ -736,6 +743,24 @@ pieces.get(0).bold(); // 只有「两」加粗；「百」、前后缀均不受�
 
 - `ParagraphTest`：坐标/代理对/null/空列表校验零写入与 `DocxOperationException`、String 单 run 原位返回同 `raw()`、List 单元素隔开前后缀、跨 run 前缀/末源后缀 `rPr` 与片段独立、空白 `xml:space`、超链接/图片/域/既有修订/`rPrChange` 目标与非目标区分拒绝。
 - `CommentsAuthoringTest` / `PatchEngineTest`：`addComment` 与替换正反序、重开后引用 run 入缓存再替换末尾，`commentRangeStart`/`commentRangeEnd`/`commentReference`/`comments.xml` 四处 ID 相同且覆盖全段正文。
+
+### N27 — `Docx.compare` 段落对齐与新增段定位：连续新增保持新版顺序、拒绝保留空段
+
+`Docx.compare(Path, Path)` 与 `Docx.compare(Path, Path, String author)`（默认作者 `Docx.DEFAULT_COMPARE_AUTHOR`）以旧文档克隆为工作树，经 `internal/compare/DocumentCompareSupport.apply` 写入文本修订后再克隆稳定化返回新 `Document`（不修改输入路径文件）。只比较顶层正文纯文本段落（LCS 对齐，锚点含首尾哨兵 `AnchorPair(-1,-1)` / `(oldSize, newSize)`），保留未改段落、旧表格相对位置与原有空段；复杂段落（超链接/图片/field/非单一样式混排）跳过。
+
+**1. 每个差异区间的插入定位纪律（防连续插段倒序）**
+
+- 外层区间**从右向左**处理相邻锚点区间（`applySegment(oldStart..oldEnd, newStart..newEnd, nextOldAnchorIndex)`），区间按 `common = min(oldCount, newCount)` 配对前缀修改、多出的旧段整体 `w:del` 文字删除、多出的新段 `newStart+common` 起插入。
+- 若 `newCount <= common` 不插入；否则在**本区间首次改动 `result` 之前**一次性确定：
+  - 文末哨兵：`boolean atEnd = (nextOldAnchorIndex == oldParagraphs.size())`，**整个区间固定沿用**（不可在第一次 `addParagraph` 后再按变化后的段数/段号重判，否则后续段会走错插入路径或倒序）。
+  - 非文末后继位置：从 **`result`** 树取原后继段底层身份 `result.paragraph(nextOldAnchorIndex).raw().getCTP()`（**禁止**把 `oldDoc`/`newDoc` 的 POI 句柄拿到 `result` 上插——三份不同 POI 树；**禁止**按段落文字或 `equals` 内容查找）。遍历 `result.raw().getBodyElements()`，**只计 `XWPFParagraph` 与 `XWPFTable`** 计算建模正文下标 `bodyIndex`（与 `Document.insertParagraph(int)` 的 `modeledBody()` 口径一致，跳过 SDT 等非建模元素——`XWPFDocument.getPosOfParagraph` 或含 SDT 原始子下标不可直接用），以 `((XWPFParagraph) el).getCTP() == anchorCtp` 引用比较定位；找不到抛 `DocxOperationException`。
+- 从左到右遍历未配对新增段：`uniformParagraphStyle(source)` 为 null（含超链接/field/非统一 run 样式等复杂段）**跳过且不推进插入下标**；非文末 `result.insertParagraph(insertAt)` 成功后 `insertAt++`，使后续新增段仍落在**同一个原后继**之前且按新版从左到右排序；文末始终 `result.addParagraph()`。每个插入段照常 `copyParagraphProperties`，仅当 `source.text()` 非空时 `addInsertion(author, text)` 并 `applyStyle`（粗体/斜体/下划线/字体/字号/颜色六样式）；受支持空段占一个位置写空 `<w:p>` 但不写空文字 `w:ins`。
+- 插入区间位于本段旧未配对区间 `[oldStart..oldEnd]` 右侧，且外层倒序保证右侧区间的插入都在本区间后继之后，因此本区间后续 `result.paragraph(oldIndex)`（`oldEnd..oldStart+common` 倒序标删）与 `result.paragraph(oldStart+i)`（配对段修改）的旧段下标不受影响；`markWholeParagraphDeleted`/`replace` 只包 `w:del`/`w:ins` 文字，不移除 `<w:p>`。
+
+**2. 接受/拒绝语义（不做段落标记修订、不批量删空段）**
+
+- 比较修订只包装文字（`<w:ins>`/`<w:del>`），不写段落标记（`pPr` 下）修订。`acceptAll()` 后新增文字生效、无本次待处理修订；`rejectAll()` 只移除 `w:ins` 内文字，**外层空 `<w:p>` 保留**——例如旧 `前,后` 与新 `前,甲,乙,后`，拒绝并保存重开后段落文本为 `["前","","","后"]`。禁止为模拟段落标记删除而批量删空段（会误删文档原有空段）。
+- 验证方法（Tests Required，`DocxCompareTest`）：用 `Docx.compare` 临时文件入口，先用命名空间 DOM 核对输出 `document.xml` 的段/表顺序与各 `<w:ins>` 文字/作者/`rPr`（live `text()` 可能不含新建 ins 文本，见 N14/N25）；再从同一输出打开**独立副本**分别 accept/reject → `save` → 重开读最终段落文本并断言无本次待处理修订；另断言输入文件字节未变、旧表相对位置不变、多间隙/重复锚点/含超链接复杂段/替换后连续新增/含空段场景。含 SDT 的手工 OOXML 探针亦验证后继 CTP 建模下标不受 SDT 偏移。
 
 ---
 

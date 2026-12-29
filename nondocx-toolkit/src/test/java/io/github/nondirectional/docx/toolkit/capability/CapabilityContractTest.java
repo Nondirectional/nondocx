@@ -96,6 +96,40 @@ class CapabilityContractTest {
   }
 
   @Test
+  void editDocument契约示例使用完整锚点且保持五参数与工具描述同步() {
+    CapabilityManifest m = tk.capability.collectManifest();
+    ToolCapabilityDescriptor edit =
+        m.tools().stream()
+            .filter(t -> "edit_document".equals(t.name()))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("缺 edit_document 工具能力"));
+
+    // 五参数签名不变
+    List<String> paramNames =
+        edit.params().stream()
+            .map(ParamCapabilityDescriptor::name)
+            .collect(java.util.stream.Collectors.toList());
+    assertThat(paramNames)
+        .containsExactlyInAnyOrder(
+            "doc_id", "ops", "dry_run", "style_profile", "expected_generation");
+
+    // 描述与能力示例不再教裸 pN/tN 锚点，examples 非空且示例内 anchor 均为完整 pN@hex / tN@hex
+    assertThat(edit.description()).contains("@").contains("read_document");
+    assertThat(edit.examples()).isNotEmpty();
+    Pattern anchorPattern = Pattern.compile("\"anchor\"\\s*:\\s*\"([^\"]*)\"");
+    Pattern fullAnchor = Pattern.compile("[pt](0|[1-9][0-9]*)@[0-9a-f]{16}");
+    for (String example : edit.examples()) {
+      Matcher matcher = anchorPattern.matcher(example);
+      while (matcher.find()) {
+        String value = matcher.group(1);
+        assertThat(fullAnchor.matcher(value).matches())
+            .as("能力示例中的 anchor 必须是完整锚点: %s in %s", value, example)
+            .isTrue();
+      }
+    }
+  }
+
+  @Test
   void digest在能力未变时稳定() {
     CapabilityManifest m1 = tk.capability.collectManifest();
     tk.capability.invalidateCache();
