@@ -25,6 +25,7 @@ import org.apache.poi.xwpf.usermodel.XWPFTableRow;
 public final class Row {
 
   private final XWPFTableRow delegate;
+  private final Table sourceTable;
 
   /**
    * 封装给定的 POI 行。
@@ -36,7 +37,17 @@ public final class Row {
    * @throws IllegalArgumentException 如果 {@code delegate} 为 {@code null}
    */
   public Row(XWPFTableRow delegate) {
+    this(delegate, null);
+  }
+
+  Row(XWPFTableRow delegate, Table sourceTable) {
     this.delegate = Objects.requireNonNull(delegate, "delegate");
+    this.sourceTable = sourceTable;
+  }
+
+  boolean matchesSource() {
+    return sourceTable == null
+        || (delegate.getTable() == sourceTable.raw() && sourceTable.matchesSource());
   }
 
   /**
@@ -52,7 +63,7 @@ public final class Row {
 
       @Override
       public Cell get(int index) {
-        return new Cell(backing.get(index));
+        return new Cell(backing.get(index), Row.this);
       }
 
       @Override
@@ -85,7 +96,7 @@ public final class Row {
     while (created.getParagraphs().size() > 0) {
       created.removeParagraph(0);
     }
-    return new Cell(created);
+    return new Cell(created, this);
   }
 
   /**

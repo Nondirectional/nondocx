@@ -93,7 +93,7 @@ public final class Header {
     return new AbstractList<Table>() {
       @Override
       public Table get(int index) {
-        return new Table(delegate.getTables().get(index));
+        return new Table(delegate.getTables().get(index), delegate);
       }
 
       @Override
@@ -122,7 +122,7 @@ public final class Header {
     while (created.getRows().size() > 0) {
       created.removeRow(0);
     }
-    return new Table(created);
+    return new Table(created, delegate);
   }
 
   /**

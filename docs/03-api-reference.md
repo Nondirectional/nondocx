@@ -206,10 +206,15 @@ p.deleteRange(period, period + 1);
 
 | 方法 | 说明 |
 |---|---|
-| `paragraphs()` / `paragraph(int i)` 👁 | cell 内段落（一个 cell 至少一段） |
+| `paragraphs()` / `paragraph(int i)` 👁 | 单元格内的段落。用 `Row.addCell()` 新建的空格可以没有段落 |
 | `addParagraph()` ✏️🔄 | cell 内追加段 |
-| `text(t)` / `text()` ✏️🔄 / 👁 | 便捷：替换/读取 cell 的全部纯文本 |
+| `text(t)` / `text()` ✏️🔄 / 👁 | 读取时拼接各段文字。写入时清空并重建首段的运行，可能丢失原样式、链接或批注引用，适合初始化新格 |
+| `replaceFirstParagraphText(text)` ✏️🔄 | 改写首段，返回当前单元格。保留整段批注、回复引用、后续段落和邻格，无段时创建一段 |
 | `markInserted(author)` / `markDeleted(author)` ✏️🔄 | 修订：cell 结构存亡（[05/04](./05-tracked-changes/04-authoring.md)） |
+
+正文、页眉和页脚的直接表格支持保真改写。仅正文支持带整段批注的首段，页眉和页脚中含批注标记的首段会被拒绝。编辑已有报价单时，可用 `cell.replaceFirstParagraphText("含税价 100 元")`。新文字按字面写入，继承首段第一个有文字的运行的字符属性。空段保留段落格式。首尾空白有效，空串或 `null` 会抛出 `IllegalArgumentException`。
+
+首段含超链接、域、图片、局部批注或修订，以及不能确认首段和批注结构时，保真入口会在写入前抛出 `UnsupportedFeatureException`。先核对目标或处理修订，避免回退到清空首段的写法。只改首段中的一部分时，可对该段调用 `replaceRange`。
 
 > **创建语义**：`addTable()`/`addRow()`/`addCell()` 都**剥离 POI 预填的默认子元素**，保证「addX = 恰好一个 X」。详见 spec N2。
 

@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
@@ -467,6 +468,87 @@ class CompilerToolsTest {
     assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(beforeOk);
 
     tk.session.closeDocx(docId);
+  }
+
+  @Test
+  void linkedCellRejectsWholeBatchBeforeBackupAndAllowsSameSnapshotRetry(@TempDir Path temp)
+      throws Exception {
+    Path file = temp.resolve("报价.docx");
+    try (Document doc = Docx.create()) {
+      var row = doc.addTable().addRow();
+      row.addCell().text("原价").paragraph(0).addHyperlink("说明", "https://example.com/price");
+      row.addCell().text("100");
+      row.addCell().text("待核");
+      doc.save(file);
+    }
+    DocxToolkit tk = new DocxToolkit();
+    String docId = ToolTestSupport.extractDocId(tk.session.openDocx(file.toString()));
+    try {
+      String prior =
+          tk.compiler.editDocument(
+              docId,
+              List.of(Map.of("op", "insert", "position", "end", "block", "上批未保存")),
+              false,
+              null,
+              1);
+      assertThat(ToolTestSupport.parse(prior).success()).isTrue();
+      assertThat(tk.session.compilerWriteCount(docId)).isOne();
+      String anchor = anchorToken(markdownOf(tk.compiler.readDocument(docId, null)), 't', 0);
+      ReferenceContext refs = tk.session.sharedReferences();
+      ReadSnapshot snapshot = refs.readSnapshot(docId);
+      assertThat(snapshot).isNotNull();
+      Document live = tk.session.getDocument(docId);
+      String beforeXml = live.raw().getDocument().getBody().xmlText();
+      List<String> beforeParts = toolPartsAndRels(live);
+
+      AtomicInteger backups = new AtomicInteger();
+      tk.compiler.setBatchRecoveryFactory(
+          (ctx, id, original) ->
+              new BatchRecovery(ctx, id, original) {
+                @Override
+                void prepare() {
+                  backups.incrementAndGet();
+                  super.prepare();
+                }
+              });
+      Map<String, Object> price =
+          Map.of("op", "table.set_cell", "anchor", anchor, "row", 0, "col", 1, "text", "120");
+      for (String text : List.of("新价", "**新价**")) {
+        Map<String, Object> linked =
+            Map.of("op", "table.set_cell", "anchor", anchor, "row", 0, "col", 0, "text", text);
+        for (boolean dryRun : new boolean[] {true, false}) {
+          String raw = tk.compiler.editDocument(docId, List.of(price, linked), dryRun, null, 1);
+          ToolResultParser.Snapshot failure = assertToolCode(raw, ToolResultCode.INVALID_ARGUMENT);
+          assertThat(failure.message()).contains("op[1]", anchor, "r0c0", "超链接", "文档未被修改");
+          assertThat(backups.get()).isZero();
+          assertThat(tk.session.compilerWriteCount(docId)).isOne();
+          assertThat(tk.session.sharedGenerations().get(docId)).isEqualTo(1L);
+          assertThat(refs.readSnapshot(docId)).isSameAs(snapshot);
+          assertThat(tk.session.getDocument(docId)).isSameAs(live);
+          assertThat(live.raw().getDocument().getBody().xmlText()).isEqualTo(beforeXml);
+          assertThat(toolPartsAndRels(live)).isEqualTo(beforeParts);
+          assertThat(textsOf(live)).contains("上批未保存");
+        }
+      }
+
+      // 沿用同一次读取的锚点，只把第二项改到安全的旁格，两项合计备份和写入各一次。
+      Map<String, Object> status =
+          Map.of("op", "table.set_cell", "anchor", anchor, "row", 0, "col", 2, "text", "**已核**");
+      String retry = tk.compiler.editDocument(docId, List.of(price, status), false, null, 1);
+      assertThat(ToolTestSupport.parse(retry).success()).as("同快照重试：%s", retry).isTrue();
+      assertThat(backups.get()).isOne();
+      assertThat(tk.session.compilerWriteCount(docId)).isEqualTo(2L);
+      assertThat(refs.readSnapshot(docId)).isNull();
+      Document current = tk.session.getDocument(docId);
+      assertThat(textsOf(current)).contains("上批未保存");
+      var row = current.tables().get(0).row(0);
+      assertThat(row.cell(0).text()).isEqualTo("原价说明");
+      assertThat(row.cell(1).text()).isEqualTo("120");
+      assertThat(row.cell(2).text()).isEqualTo("已核");
+    } finally {
+      tk.compiler.setBatchRecoveryFactory(null);
+      tk.session.closeDocx(docId);
+    }
   }
 
   // ---------- A0 复现：旧锚点误删、裸 ID 误接受、旧表锚点误写与混批部分写入 ----------

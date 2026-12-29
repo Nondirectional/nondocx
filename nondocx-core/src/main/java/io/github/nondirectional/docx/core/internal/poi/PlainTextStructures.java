@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Set;
 import javax.xml.namespace.QName;
 import org.apache.xmlbeans.XmlCursor;
+import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTR;
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTRow;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -72,35 +73,62 @@ public final class PlainTextStructures {
       names(
           "ins del moveFrom moveTo cellIns cellDel cellMerge pPrChange rPrChange tcPrChange trPrChange numberingChange");
 
-  /** 段内范围校验看不到外层存亡修订。只检查当前段、格、行的属性，不连带拒绝旁边的独立单元格。 */
+  /** 模板字段仍只检查所属段、格与行的常规属性。 */
   public static void validateUnrevisedContext(Paragraph paragraph) {
-    Node node = paragraph.raw().getCTP().getDomNode();
+    validateContext(paragraph.raw().getCTP().getDomNode(), false);
+  }
+
+  // 空格尚无段落时，从 tc 开始。只查目标的属性，不进入同表其他格的内容。
+  static void validateCellContext(Node node) {
+    validateContext(node, true);
+  }
+
+  private static void validateContext(Node node, boolean cellEdit) {
     while (node != null && W.equals(node.getNamespaceURI())) {
       String name = node.getLocalName();
       if (!"p".equals(name) && !"tc".equals(name) && !"tr".equals(name)) {
         break;
       }
-      String properties = name + "Pr";
-      for (Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
-        if (properties.equals(child.getLocalName()) && W.equals(child.getNamespaceURI())) {
-          rejectRevisions(child);
-        }
+      checkProperties(node, name + "Pr", cellEdit);
+      if (cellEdit && "tr".equals(name)) {
+        checkProperties(node, "tblPrEx", true);
       }
       node = node.getParentNode();
     }
   }
 
-  private static void rejectRevisions(Node properties) {
+  static void validateCellRun(CTR run) {
+    checkProperties(run.getDomNode(), "rPr", true);
+  }
+
+  // POI 的单值 getter 只返回第一个属性节点，范围改写也只复制第一份 rPr。
+  private static void checkProperties(Node parent, String propertyName, boolean cellEdit) {
+    boolean seen = false;
+    for (Node child = parent.getFirstChild(); child != null; child = child.getNextSibling()) {
+      if (!W.equals(child.getNamespaceURI()) || !propertyName.equals(child.getLocalName())) {
+        continue;
+      }
+      if (cellEdit && seen) {
+        throw new UnsupportedFeatureException("单元格改写目标存在重复属性 w:" + propertyName);
+      }
+      seen = true;
+      rejectRevisions(child, cellEdit);
+    }
+  }
+
+  private static void rejectRevisions(Node properties, boolean deep) {
     for (Node child = properties.getFirstChild(); child != null; child = child.getNextSibling()) {
-      if (!W.equals(child.getNamespaceURI())) {
+      if (child.getNodeType() != Node.ELEMENT_NODE) {
         continue;
       }
       String name = child.getLocalName();
-      if (REVISIONS.contains(name)) {
+      boolean word = W.equals(child.getNamespaceURI());
+      if (word && (REVISIONS.contains(name) || (deep && name.endsWith("Change")))) {
         throw new UnsupportedFeatureException("段落或所属单元格、表格行存在修订 w:" + name + "，请先处理修订");
       }
-      if ("rPr".equals(name) || "numPr".equals(name)) {
-        rejectRevisions(child);
+      // 单元格写回要检查整个属性树，包括 pPr/sectPr 与行上的 tblPrEx。
+      if (deep || (word && ("rPr".equals(name) || "numPr".equals(name)))) {
+        rejectRevisions(child, deep);
       }
     }
   }

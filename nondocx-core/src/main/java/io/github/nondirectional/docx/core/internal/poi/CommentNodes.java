@@ -534,6 +534,44 @@ public final class CommentNodes {
     locateParentAnchor(document, parentId);
   }
 
+  // 正文中存在同 ID 的合法批注，不能证明其他部件或段落内的标记也是完整锚点。
+  static void validateAnchorInParagraph(XWPFParagraph paragraph, String id) {
+    ParentAnchor anchor = locateParentAnchor(paragraph.getDocument(), id);
+    if (anchor.start.getParentNode() != paragraph.getCTP().getDomNode()) {
+      throw new UnsupportedFeatureException("批注 " + id + " 的正文锚点不属于目标首段");
+    }
+    // 回复分配 ID 和批注读取使用 POI 的活列表。仅在 XML 中存在的目标仍可能被同批回复复用 ID。
+    XWPFComments part = paragraph.getDocument().getDocComments();
+    var live = part.getComments();
+    var xml = part.getCtComments();
+    boolean found = false;
+    if (live != null && live.size() == xml.sizeOfCommentArray()) {
+      for (int i = 0; i < live.size(); i++) {
+        XWPFComment entry = live.get(i);
+        if (entry == null
+            || entry.getComments() != part
+            || entry.getCtComment() != xml.getCommentArray(i)) {
+          throw new UnsupportedFeatureException("批注列表与 comments.xml 不一致，请核对文档后重读");
+        }
+        try {
+          if (id.equals(entry.getId())) {
+            if (found || entry.getCtComment().getDomNode() != anchor.comment) {
+              throw new UnsupportedFeatureException("批注 " + id + " 在活列表中无法唯一定位");
+            }
+            found = true;
+          }
+        } catch (IllegalArgumentException e) {
+          var failure = new UnsupportedFeatureException("批注列表含无效 ID，请核对文档后重读");
+          failure.initCause(e);
+          throw failure;
+        }
+      }
+    }
+    if (!found) {
+      throw new UnsupportedFeatureException("批注 " + id + " 与活列表不一致，请核对文档后重读");
+    }
+  }
+
   /**
    * 共享父锚点定位器：只读定位并严格校验父批注锚点，供公共只读校验与 {@link #replyToComment} 写入前第一步共同调用。
    *

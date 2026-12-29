@@ -11,6 +11,7 @@ import io.github.nondirectional.docx.core.internal.util.Objects;
 import java.util.AbstractList;
 import java.util.List;
 import java.util.function.Consumer;
+import org.apache.poi.xwpf.usermodel.IBody;
 import org.apache.poi.xwpf.usermodel.XWPFTable;
 import org.apache.poi.xwpf.usermodel.XWPFTableRow;
 
@@ -28,6 +29,7 @@ import org.apache.poi.xwpf.usermodel.XWPFTableRow;
 public final class Table implements BodyElement {
 
   private final XWPFTable delegate;
+  private final IBody sourceBody;
 
   /**
    * 封装给定的 POI 表格。
@@ -39,7 +41,22 @@ public final class Table implements BodyElement {
    * @throws IllegalArgumentException 如果 {@code delegate} 为 {@code null}
    */
   public Table(XWPFTable delegate) {
+    this(delegate, null);
+  }
+
+  /**
+   * 文档生成活视图的内部构造入口。保留来源，供单元格保真写入时核对所属部件。
+   *
+   * @param delegate 底层 POI 表格
+   * @param sourceBody 提供该表的正文、页眉或页脚，直接包装 POI 对象时可为空
+   */
+  public Table(XWPFTable delegate, IBody sourceBody) {
     this.delegate = Objects.requireNonNull(delegate, "delegate");
+    this.sourceBody = sourceBody;
+  }
+
+  boolean matchesSource() {
+    return sourceBody == null || delegate.getBody() == sourceBody;
   }
 
   /**
@@ -55,7 +72,7 @@ public final class Table implements BodyElement {
 
       @Override
       public Row get(int index) {
-        return new Row(backing.get(index));
+        return new Row(backing.get(index), Table.this);
       }
 
       @Override
@@ -94,7 +111,7 @@ public final class Table implements BodyElement {
     while (created.getTableCells().size() > 0) {
       created.removeCell(0);
     }
-    return new Row(created);
+    return new Row(created, this);
   }
 
   /**
@@ -164,7 +181,7 @@ public final class Table implements BodyElement {
       throw new IllegalStateException("在位置 " + targetIndex + " 插入行拷贝失败（不应发生）");
     }
     ctTbl.removeTr(targetIndex);
-    return new Row(delegate.getRow(targetIndex));
+    return new Row(delegate.getRow(targetIndex), this);
   }
 
   /**

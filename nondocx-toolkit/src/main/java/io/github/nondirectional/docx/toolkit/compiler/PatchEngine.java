@@ -4,9 +4,11 @@ import io.github.nondirectional.docx.core.api.Document;
 import io.github.nondirectional.docx.core.api.exception.DocxException;
 import io.github.nondirectional.docx.core.api.style.Alignment;
 import io.github.nondirectional.docx.core.api.style.RunStyle;
+import io.github.nondirectional.docx.core.api.table.Cell;
 import io.github.nondirectional.docx.core.api.table.Table;
 import io.github.nondirectional.docx.core.api.text.Paragraph;
 import io.github.nondirectional.docx.core.api.text.Run;
+import io.github.nondirectional.docx.core.internal.poi.CellTextEdits;
 import io.github.nondirectional.docx.toolkit.compiler.MarkdownDoc.Block;
 import io.github.nondirectional.docx.toolkit.compiler.MarkdownDoc.Heading;
 import io.github.nondirectional.docx.toolkit.compiler.MarkdownDoc.ListItem;
@@ -55,7 +57,7 @@ import java.util.Set;
  *   <li>{@code delete}——删除段落（删表不在 v2：core 无 API）；
  *   <li>{@code set_style}——套 profile 的 {@code body}/{@code heading} 样式，或显式 {@code align}/{@code
  *       line_spacing}/{@code bold}/{@code italic}（bold/italic 为整段字符格式，可与其余叠加）；
- *   <li>{@code table.set_cell}——改单元格文本；
+ *   <li>{@code table.set_cell}——改写单元格首段，保留整段批注和继承的字符属性；
  *   <li>{@code table.add_row}——末尾加一行（可带初始文本）；
  *   <li>{@code tracked.insert} / {@code tracked.delete} / {@code tracked.replace}——修订模式 （tracked
  *       changes）写作：ins / del / del+ins 配对，{@code author} 必传，{@code text} 支持 {@code **粗**}/{@code
@@ -299,6 +301,10 @@ public final class PatchEngine {
     }
     // 同批回复与删除/单元格改写的冲突检查：全部计划生成后、dryRun 返回与正式执行前统一跑一次（与 op 顺序无关）。
     checkReplyConflicts(snapshot);
+    // 保留批注回复冲突的优先级。预演和正式执行共用只读检查，所有格通过后才允许备份。
+    for (CellEditRef edit : snapshot.cellEdits) {
+      edit.validate(snapshot.doc);
+    }
     if (dryRun) {
       return new PatchResult(true, plannedOps.size(), List.of(), List.of(), plannedText);
     }
@@ -320,7 +326,7 @@ public final class PatchEngine {
   }
 
   /**
-   * 同批回复与破坏性操作的冲突检查：在全部计划生成后、dryRun 返回前及正式 execute 前统一执行一次，保证与 op 先后顺序无关。
+   * 同批回复与删除或单元格改写的冲突检查：在全部计划生成后、dryRun 返回前及正式 execute 前统一执行一次，保证与 op 先后顺序无关。
    *
    * <p>仅拦截两类交集：① {@code delete} 的段落包含回复父批注起点；② {@code table.set_cell} 的目标单元格<b>首段</b> 包含回复父批注起点。 父
    * id 在目标段 {@code paragraph.comments()} 的 id 集合中即代表父起点落在该段（core
@@ -337,7 +343,9 @@ public final class PatchEngine {
     }
     List<Set<String>> cellFirstParaIds = new ArrayList<>(snapshot.cellEdits.size());
     for (CellEditRef ce : snapshot.cellEdits) {
-      cellFirstParaIds.add(ce.firstPara == null ? null : commentIdsOf(ce.firstPara));
+      Paragraph first =
+          CellTextEdits.firstParagraphForConflict(snapshot.doc, ce.table, ce.row, ce.col, ce.cell);
+      cellFirstParaIds.add(first == null ? null : commentIdsOf(first));
     }
 
     for (ReplyRef reply : snapshot.replies) {
@@ -375,7 +383,7 @@ public final class PatchEngine {
                   + ce.positionDesc
                   + " 冲突：目标单元格首段包含父批注 #"
                   + reply.commentId
-                  + " 的起点，同批改写该单元格会破坏回复锚点。请拆成两次 edit_document，并在两次正式写入之间重新 read_document 核对位置与批注");
+                  + " 的起点，不支持同批改写该单元格并回复首段批注。请拆成两次 edit_document，并在两次正式写入之间重新 read_document 核对位置与批注");
         }
       }
     }
@@ -833,7 +841,11 @@ public final class PatchEngine {
     if (snapshot.targets.isStrict()) {
       snapshot.targets.checkStrictTableCell(table, anchor, row, col, index);
     }
-    String text = str(op, "text", index);
+    String position = anchor + " r" + row + "c" + col;
+    Object value = op.get("text");
+    if (value == null || String.valueOf(value).isEmpty()) {
+      throw new PatchException("op[" + index + "] table.set_cell " + position + " 缺少必填字段 text");
+    }
     if (row < 0 || row >= table.rows().size()) {
       throw new PatchException(
           "op[" + index + "] " + anchor + " row " + row + " 越界（共 " + table.rows().size() + " 行）");
@@ -843,15 +855,13 @@ public final class PatchEngine {
       throw new PatchException(
           "op[" + index + "] " + anchor + " col " + col + " 越界（该行共 " + cols + " 列）");
     }
-    // 记录合法 set_cell 的现有首段（只读 cell.paragraphs()，无首段不创建），供回复冲突统一检查。
-    io.github.nondirectional.docx.core.api.table.Cell targetCell =
-        table.rows().get(row).cells().get(col);
-    List<Paragraph> cellParas = targetCell.paragraphs();
-    Paragraph firstPara = cellParas.isEmpty() ? null : cellParas.get(0);
-    snapshot.cellEdits.add(new CellEditRef(index, anchor + " r" + row + "c" + col, firstPara));
-    // text 按 Markdown 行内标记解析：**任务** → 文本「任务」+ 加粗 run（Markdown 是内容语言）。
-    List<MarkdownDoc.Span> spans = MarkdownParser.parseInline(text);
-    return new PlannedOp("table.set_cell " + anchor + " r" + row + "c" + col) {
+    Cell cell = table.row(row).cell(col);
+    List<MarkdownDoc.Span> spans =
+        nonEmptySpans(String.valueOf(value), index, " table.set_cell " + position);
+    boolean formatted =
+        spans.stream().anyMatch(s -> s.bold() || s.italic() || s.code() || s.underline());
+    snapshot.cellEdits.add(new CellEditRef(index, position, table, row, col, cell));
+    return new PlannedOp("table.set_cell " + position) {
       @Override
       void execute(
           Document doc,
@@ -859,40 +869,29 @@ public final class PatchEngine {
           List<String> changed,
           List<String> warningsOut,
           StyleProfile profile) {
-        var cell = table.rows().get(row).cells().get(col);
-        boolean plain =
-            spans.size() == 1
-                && !spans.get(0).bold()
-                && !spans.get(0).italic()
-                && !spans.get(0).code()
-                && !spans.get(0).underline();
-        if (plain) {
-          cell.text(spans.get(0).text());
+        if (!formatted) {
+          cell.replaceFirstParagraphText(String.join("", spanTexts(spans)));
         } else {
-          // 重建单元格首段为多 run，逐 span 套行内格式 + profile 字体
-          var paragraph = cell.paragraph(0);
-          while (paragraph.runs().size() > 0) {
-            paragraph.removeInlineElement(paragraph.runs().size() - 1);
-          }
-          for (MarkdownDoc.Span span : spans) {
-            Run run = paragraph.addRun(span.text());
-            if (span.bold()) {
-              run.bold();
+          // 同格可连续改写，是否已有正文须以执行时的首段为准。
+          boolean empty = cell.paragraphs().isEmpty() || cell.paragraph(0).text().isEmpty();
+          List<Run> pieces = CellTextEdits.replacePieces(cell, spanTexts(spans));
+          for (int i = 0; i < pieces.size(); i++) {
+            Run run = pieces.get(i);
+            MarkdownDoc.Span span = spans.get(i);
+            if (empty) {
+              if (!span.code()) {
+                DocumentCompiler.applyRunFonts(run, profile.bodyLatin(), profile.bodyEastAsia());
+              }
+              if (profile.bodySizePt() != null) {
+                run.fontSize(profile.bodySizePt());
+              }
             }
-            if (span.italic()) {
-              run.italic();
+            // POI 只填空缺的 hAnsi 和 cs，继承的主题字体也能盖过显式字体。
+            // 仅代码片段重设字体，其他字符属性以及普通片段的字体均保留。
+            if (span.code() && profile.codeFont() != null && run.raw().getCTR().isSetRPr()) {
+              run.raw().getCTR().getRPr().getRFontsList().clear();
             }
-            if (span.underline()) {
-              run.underline();
-            }
-            if (span.code()) {
-              DocumentCompiler.applyRunFonts(run, profile.codeFont(), profile.codeFont());
-            } else {
-              DocumentCompiler.applyRunFonts(run, profile.bodyLatin(), profile.bodyEastAsia());
-            }
-            if (profile.bodySizePt() != null) {
-              run.fontSize(profile.bodySizePt());
-            }
+            applySpanFormat(run, span, profile);
           }
         }
         changed.add(anchor);
@@ -1426,6 +1425,10 @@ public final class PatchEngine {
 
   /** 过滤空文本 span 并保证非空（避免解析结果进入 core 范围 API 后触发执行期空串校验）。 */
   private static List<MarkdownDoc.Span> nonEmptySpans(String text, int index) {
+    return nonEmptySpans(text, index, "");
+  }
+
+  private static List<MarkdownDoc.Span> nonEmptySpans(String text, int index, String location) {
     List<MarkdownDoc.Span> parsed = MarkdownParser.parseInline(text);
     List<MarkdownDoc.Span> nonEmpty = new ArrayList<>(parsed.size());
     for (MarkdownDoc.Span span : parsed) {
@@ -1434,7 +1437,7 @@ public final class PatchEngine {
       }
     }
     if (nonEmpty.isEmpty()) {
-      throw new PatchException("op[" + index + "] text 解析行内标记后无可写入文本: " + text);
+      throw new PatchException("op[" + index + "]" + location + " text 解析行内标记后无可写入文本: " + text);
     }
     return nonEmpty;
   }
@@ -1607,16 +1610,39 @@ public final class PatchEngine {
     }
   }
 
-  /** C3 冲突记录：一次 table.set_cell 的计划下标、位置描述与批前目标单元格首段（可为 null，不创建段落）。 */
+  /** C3 冲突记录：一次 table.set_cell 的计划下标、位置描述与批前目标单元格（不创建段落）。 */
   private static final class CellEditRef {
     private final int opIndex;
     private final String positionDesc;
-    private final Paragraph firstPara;
+    private final Table table;
+    private final int row;
+    private final int col;
+    private final Cell cell;
 
-    private CellEditRef(int opIndex, String positionDesc, Paragraph firstPara) {
+    private CellEditRef(
+        int opIndex, String positionDesc, Table table, int row, int col, Cell cell) {
+      this.table = table;
+      this.row = row;
+      this.col = col;
       this.opIndex = opIndex;
       this.positionDesc = positionDesc;
-      this.firstPara = firstPara;
+      this.cell = cell;
+    }
+
+    private void validate(Document doc) {
+      try {
+        CellTextEdits.validateAt(doc, table, row, col, cell);
+      } catch (DocxException | IllegalArgumentException e) {
+        throw new PatchException(
+            "op["
+                + opIndex
+                + "] table.set_cell "
+                + positionDesc
+                + " 无法安全改写首段："
+                + e.getMessage()
+                + "。请核对首段结构或选择普通文本单元格",
+            e);
+      }
     }
   }
 

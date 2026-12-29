@@ -1,8 +1,10 @@
 package io.github.nondirectional.docx.core.api.table;
 
+import io.github.nondirectional.docx.core.api.exception.UnsupportedFeatureException;
 import io.github.nondirectional.docx.core.api.style.Shading;
 import io.github.nondirectional.docx.core.api.style.VerticalAlign;
 import io.github.nondirectional.docx.core.api.text.Paragraph;
+import io.github.nondirectional.docx.core.internal.poi.CellTextEdits;
 import io.github.nondirectional.docx.core.internal.poi.ShadingNodes;
 import io.github.nondirectional.docx.core.internal.util.Objects;
 import java.util.AbstractList;
@@ -27,6 +29,8 @@ import org.apache.poi.xwpf.usermodel.XWPFTableCell;
 public final class Cell {
 
   private final XWPFTableCell delegate;
+  // 仅用于保真写入时核对来源，避免 POI 的可变格列表借用其他行的格。位置和内容仍从活视图获取。
+  private final Row sourceRow;
 
   /**
    * 封装给定的 POI 单元格。
@@ -38,7 +42,12 @@ public final class Cell {
    * @throws IllegalArgumentException 如果 {@code delegate} 为 {@code null}
    */
   public Cell(XWPFTableCell delegate) {
+    this(delegate, null);
+  }
+
+  Cell(XWPFTableCell delegate, Row sourceRow) {
     this.delegate = Objects.requireNonNull(delegate, "delegate");
+    this.sourceRow = sourceRow;
   }
 
   /**
@@ -99,6 +108,8 @@ public final class Cell {
    * <p>如果单元格为空，则创建一个段落；否则清除第一个段落现有的运行 并添加一个携带文本的单个运行。第一个段落之后的段落保持 不变（多段落内容请使用 {@link #paragraphs()}
    * / {@link #addParagraph()}）。 这镜像了 POI 的 {@code XWPFTableCell.setText}。
    *
+   * <p>重建首段可能丢失原有格式、超链接与批注引用。编辑既有文档时可用 {@link #replaceFirstParagraphText(String)}。
+   *
    * @param text 要写入第一个段落的文本（不能为 {@code null}）
    * @return 此单元格
    * @throws IllegalArgumentException 如果 {@code text} 为 {@code null}
@@ -106,6 +117,26 @@ public final class Cell {
   public Cell text(String text) {
     Objects.requireNonNull(text, "text");
     delegate.setText(text);
+    return this;
+  }
+
+  /**
+   * 用非空纯文本改写首段，按字面写入，保留后续段落和整段批注。没有段落时创建一个段落。
+   *
+   * <p>适用于正文、页眉和页脚的直接表格，仅正文支持带批注的首段。新文字继承首个有文字的运行的字符属性。已有超链接、域、修订或局部批注等无法安全改写的结构在写入前拒绝。
+   * 需要替换首段中的部分文字时请使用 {@link Paragraph#replaceRange(int, int, String)}。
+   *
+   * @param text 新文字，允许空白
+   * @return 当前单元格
+   * @throws IllegalArgumentException 如果文字为 null 或空串
+   * @throws UnsupportedFeatureException 如果首段不能安全改写
+   */
+  public Cell replaceFirstParagraphText(String text) {
+    if (sourceRow != null
+        && (sourceRow.raw() != delegate.getTableRow() || !sourceRow.matchesSource())) {
+      throw new UnsupportedFeatureException("单元格视图与所属行、表格或文档不一致，请核对文档后重读");
+    }
+    CellTextEdits.replacePlain(this, text);
     return this;
   }
 

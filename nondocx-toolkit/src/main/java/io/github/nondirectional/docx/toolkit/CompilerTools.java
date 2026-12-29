@@ -367,7 +367,7 @@ public final class CompilerTools extends ToolkitToolContext {
               + "replace_text（anchor+find+text，段落内精确子串；同段全部非重叠命中从左到右匹配后统一替换，重复文本会全部替换；"
               + "text 支持行内标记 **粗体**/*斜体*/`代码`/<u>下划线</u>，如把「结论」换成加粗：text=**结论：通过**；跨 run 保留前后缀与字符属性）、"
               + "delete（anchor 段落）、set_style（anchor + style=body/heading 或 align/line_spacing/bold/italic）、"
-              + "table.set_cell（anchor+row+col+text）、table.add_row（anchor+cells）、"
+              + "table.set_cell（anchor+row+col+text，只改首段，继承起始文字格式并保留整段批注，链接、局部批注等复杂结构整批拒绝）、table.add_row（anchor+cells）、"
               + "tracked.insert/tracked.delete/tracked.replace（修订模式，anchor+find/text+author 必传，text 支持行内标记）、"
               + "tracked.set_style（anchor+find+bold/italic+author 必传，bold/italic 至少给一个，不改文本只提交通属性修订）、"
               + "footer.set_page_number（format 含 {page}/{pages} 占位符）、header.set_text（text 支持行内标记，追加页眉段）、"

@@ -241,7 +241,7 @@ public final class Document implements AutoCloseable {
 
       @Override
       public Table get(int index) {
-        return new Table(backing.get(index));
+        return new Table(backing.get(index), delegate);
       }
 
       @Override
@@ -264,7 +264,7 @@ public final class Document implements AutoCloseable {
     while (created.getRows().size() > 0) {
       created.removeRow(0);
     }
-    return new Table(created);
+    return new Table(created, delegate);
   }
 
   // ---------- section views ----------
@@ -702,12 +702,12 @@ public final class Document implements AutoCloseable {
     return sectPrs;
   }
 
-  private static BodyElement wrap(IBodyElement element) {
+  private BodyElement wrap(IBodyElement element) {
     if (element instanceof XWPFParagraph) {
       return new Paragraph((XWPFParagraph) element);
     }
     if (element instanceof XWPFTable) {
-      return new Table((XWPFTable) element);
+      return new Table((XWPFTable) element, delegate);
     }
     throw new IllegalArgumentException("不支持的正文元素类型：" + element.getClass().getName());
   }
