@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 2
+- **Total Sessions**: 3
 - **Last Active**: 2026-12-29
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~46 | Active |
+| `journal-1.md` | ~70 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 3 | 2026-12-29 | 第三期 · 批次失败恢复与文档安全保存 | `414e181aac8ef85043acc34c3658ed53b03aaf12` | `main` |
 | 2 | 2026-12-29 | 第二期 · 稳定寻址、文档比较顺序与批注回复结构 | `cebc3f0fe68ce02c89e1a0e3cdbe5bfe639f96ed` | `main` |
 | 1 | 2026-12-29 | nondocx 迭代路线与首期文本编辑保真重构 | `959f4bb46cca06e9d0c541fca640393471d9c498` | `main` |
 <!-- @@@/auto:session-history -->

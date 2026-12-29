@@ -44,3 +44,27 @@
 - 验证　LibreOffice Writer headless 客户端交叉验证通过：比较留痕、接受、拒绝与多级回复产物均正常打开并导出 PDF，接受顺序与留痕版 PNG（修订竖线及下划线顺序）目视核对符合预期
 - 验证　独立评审员 EndToEndProbe（以 --release 11 编译）在 JDK 21 与 JDK 11 运行时执行均返回 ALL_PROBE_OK 全部断言通过
 - 复核　independent review (del_8ckka4_a8ey (/tmp/acp-delegate/del_8ckka4_a8ey.out, session /tmp/acp-delegate/del_8ckka4_a8ey.session.jsonl)；前轮 del_8cdft3_cl74 (/tmp/acp-delegate/del_8cdft3_cl74.out)): 经全新上下文只读 reviewer 独立评审，最终候选范围（core/toolkit 生产与测试代码、工具注解、demo/eval prompt、5 份指定 docs，以及 poi-bridge N23/N24/N26/N27 与 agent-single 更新规范）全部检查通过并给出 DONE PASS：双 JDK 全量 verify 共 874 项测试全部通过、规范与代码逐行核对一致、端到端探针在双 JDK 下全部通过、PRD 各验收项均有充分证据、用户迁移改动完整保留，详实记录见 implement.md。
+
+
+## Session 3: 第三期 · 批次失败恢复与文档安全保存
+<!-- nonllis:session 3 -->
+
+- **Date**: 2026-12-29 · **Task**: 12-29-docx-batch-recovery · **Branch**: `main`
+- 摘要　完成第三期批次失败恢复与文档安全保存重构：编译器批次预开备用树回滚与句柄失效隔离、writeApplied 与 compilerWriteCount 真实写入计数、Document.saveAtomically 原子替换与 DocxSaveUncertainException、demo 轮末按实际写入驱动保存与文档切换互斥及前端一致渲染，同步成本实测、文档规范与回归测试并通过双 JDK 全量验证和两轮独立评审。
+- 提交　`414e181aac8ef85043acc34c3658ed53b03aaf12` feat(core,toolkit,demo): 第三期批次失败恢复与安全路径原子保存重构
+- 验证　mvn -B -ntp clean verify（JDK 21.0.12.1）通过：BUILD SUCCESS，Spotless 检查通过，977 项用例全部通过（core 461、toolkit 411、examples 20、demo 85）
+- 验证　mvn -B -ntp clean verify（JDK 11.0.32 真实运行时）通过：BUILD SUCCESS，Spotless 检查通过，977 项用例全部通过（core 461、toolkit 411、examples 20、demo 85）
+- 验证　PRD 切片验证 A0 至 E4 全部命令执行通过：BUILD SUCCESS，CapabilityContractTest 通过，SurfaceSwitchTest 通过，EvalRunnerTest 通过，ReviewSubAgentTest 通过
+- 验证　CompilerRecoveryCostProbe 成本探针原样命令通过：BUILD SUCCESS，Surefire 记录 1 项用例通过，16 组样本与策略组合的正确性和内存断言全部通过
+- 验证　改前复现证据核对通过：A0 改前 XML 35 项中 3 项触发预期断言核对通过，E0 改前 2 项误保存复现核对通过，P3-1 门闩测试改前预期断言核对通过且改后全部通过
+- 验证　LibreOffice Writer 24.2.7.2 客户端交叉验证通过：恢复后保存的 DOCX 导出 PDF 通过，PDF 文本提取核对通过且只包含预期正文与页眉
+- 复核　independent review (independent review (del_8gxwlv_9c8l (/tmp/acp-delegate/del_8gxwlv_9c8l.out, session /tmp/acp-delegate/del_8gxwlv_9c8l.session.jsonl, PI_SESSION_ID=01a2c100-f3d4-7540-8fde-2efab8119673); 前轮 del_8g139l_swfh (/tmp/acp-delegate/del_8g139l_swfh.out, PI_SESSION_ID=01a2c0e9-9739-772c-a706-2cbe7d061f40))): 经两轮全新上下文只读 reviewer 独立评审，最终候选树 4271810b456d25093ebbfc215e1488b28b952b50（51 个文件，含部分暂存选中行）范围全部检查通过并给出 DONE PASS，覆盖批次备份回滚与句柄隔离、writeApplied 与 compilerWriteCount 写入计数、Document.saveAtomically 原子路径保存与 DocxSaveUncertainException、demo 轮末写入判定与文档切换互斥和前端渲染、成本探针与文档规范同步；复审员在独立目录自行运行 JDK 21.0.12.1 与 JDK 11.0.32 全量 clean verify 共 977 项用例全部执行并通过、Spotless 检查通过，核准的候选树与提交树完全一致，用户迁移改动完整保留，详实记录见 implement.md。
+- 记录　方案采用内存预开备用 Document 换入回滚（preopen-standby），预检与 dry_run 零备份，写包前失败报 backup_failed、写包后或恢复失败报 session_invalidated 诚实隔离，代码不设按文档大小静默关闭保护的开关
+- 记录　安全保存采用同目录临时文件+写出校验+Docx.open 重开+POSIX 权限复制+单次 ATOMIC_MOVE 原子替换，不支持原子移动明确报错不退回普通覆盖，结果未知抛 DocxSaveUncertainException 且不删目标
+- 记录　取消策略按 PRD 与 Design 采用无写入风险直接终态、有写入或 unknown 风险从磁盘重开恢复成功才发 cancelled，保存开始后迟到取消不推翻；runStream 在句柄重开前单次清零取消标记
+- 记录　规范沉淀（nonllis-check spec 判断）在工作提交前完成：已跟踪规范 agent-single.md 与 poi-bridge.md（N28）随工作提交纳入并经两轮独立评审核对与代码一致；error-handling.md 属用户预存未跟踪迁移规范，已在工作区同步但未混入本任务提交
+- 记录　部分暂存与提交完整性：仅暂存本任务 51 个文件，4 个重叠文件中 5 行用户预存 .trellis→.nonllis 链接替换行及用户其余迁移脏文件全部保留在工作区未暂存；真实索引 write-tree 与提交树均为已核准候选树 4271810b456d25093ebbfc215e1488b28b952b50
+- 记录　独立评审与修复链：首轮 del_8g139l_swfh DONE PASS（976 项双 JDK 独立复跑）附 3 项非阻断 P3，主会话全部修复并复验（含 P3-1 先行为红后转绿与探针重跑 401.9s），候选树变更后未复用旧结论，另开第二轮全新上下文 del_8gxwlv_9c8l 独立复跑 JDK 21/11 clean verify 各 977 项通过后 DONE PASS
+- 记录　dispatch 统计：worker 派发共 6 次（Wave 1 新派 4 个并行 worker，Wave 2 resumeFrom 续跑 2 个 worker 实现 B1/B2/C2 与 E1–E4），reviewer 新上下文派发共 2 次（每轮均独立复核通过）
+- 待办　后续维护可顺手将 research/cost-measurement.md §4.1 长轮堆增长区间文字 0.09–0.16 MiB 与同节表格最大值统一为 0.09–0.17 MiB（第二轮复审 P3 纯文字笔误，复审员明确不影响原候选提交与验收）
+- 待办　如需桌面/模型端额外确信，可在具备 JDK 17、Word/WPS、OnlyOffice Document Server 与真实模型 API 的环境单独授权补做客户端渲染与端到端模型评测
