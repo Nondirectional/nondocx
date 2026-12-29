@@ -99,3 +99,21 @@
 - 复核　independent review (/root/phase5_review): DONE PASS。独立只读核对 A1–C2、14 文件、目标解析与回调、隔离负向对照、三 JDK 回归、公开 API 和能力摘要。候选树 1e8c953d06bf16819ab21865f1cdde6cb4132c3d 与提交完全一致，未包含既有迁移改动。
 - 记录　Q1A 保留现有 Maven 坐标和 chain 传递关系，独立消费需求明确后再评估拆分。边界由 CI 和接入文档维护，未改公开契约。
 - 记录　实施阶段并行派发两项，独立评审一次通过，复验一次导出版本，无返工。实施及评审约 6 分钟。
+
+
+## Session 6: 第六期 · 表格单元格改写保真与批注保护
+<!-- nonllis:session 6 -->
+
+- **Date**: 2026-12-29 · **Task**: 12-29-docx-cell-edit-fidelity · **Branch**: `main`
+- 摘要　Java 增加单元格首段保真改写，table.set_cell 共用预检和安全写回，保留样式、批注与回复并在目标不安全时整批拒绝。
+- 提交　`649a89a3111f0a535a9257c8780fb874e5493d5b` fix(core,toolkit): 保真改写表格首段并保护批注引用
+- 验证　mvn -B -ntp -pl nondocx-toolkit -am verify passed (1077 tests)
+- 验证　JDK 11/17/21 mvn -B -ntp clean verify passed (1186 tests per JDK, Spotless included)
+- 验证　bash scripts/check-compiler-boundary.sh passed on JDK 11/17/21
+- 验证　git diff --cached --check passed
+- 验证　DOCX XML and LibreOffice PDF smoke tests passed
+- 验证　Tool capability comparison passed (68 tools)
+- 复核　independent review (/root/cell6_final_review): DONE PASS。产品树 425c9080 经 /root/cell6_integrity_review 独立评审通过。最终树 68c34242 全部 22 文件、A1–D1、N30、任务记录和三套导出及验证证据经 /root/cell6_final_review 独立复核通过，提交树一致。
+- 记录　dispatch: researcher=2，worker=3，reviewer=9。实施至归档约 48 分钟，独立评审含修复复验约 40 分钟。三类测试由 worker 分文件完成，主会话实施、集成并复验，宿主默认模型。
+- 记录　前七轮评审未通过，依次补齐 XML 错位与断连、重复格、行表和跨文档来源、段落及页眉页脚、批注父段及行修订、活列表与代码字体、重复属性与分节修订。复现后修复，产品和完整候选再经两轮独立评审通过。
+- 记录　旧 Cell.text(String) 保持兼容。页眉页脚仅支持无批注普通首段。并发校验曾在既有测试遇到共享临时文件冲突，隔离临时目录后全量通过。未测真实模型、Word、WPS、OnlyOffice、远端 CI 或发布。

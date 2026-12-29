@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 5
+- **Total Sessions**: 6
 - **Last Active**: 2026-12-29
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~101 | Active |
+| `journal-1.md` | ~119 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 6 | 2026-12-29 | 第六期 · 表格单元格改写保真与批注保护 | `649a89a3111f0a535a9257c8780fb874e5493d5b` | `main` |
 | 5 | 2026-12-29 | 第五期 · 编译器依赖边界与架构重构评估 | `28e5d1c1c59917009cd3ba2ff5a450fe19571a9c` | `main` |
 | 4 | 2026-12-29 | 第四期 · 模板填充保真与表格重试 | `4b8968d551435db2cc91efae0495d564ce16ec5e` | `main` |
 | 3 | 2026-12-29 | 第三期 · 批次失败恢复与文档安全保存 | `414e181aac8ef85043acc34c3658ed53b03aaf12` | `main` |
