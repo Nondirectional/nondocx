@@ -7,7 +7,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * demo 的单文档会话状态:跟踪当前磁盘 docx + OnlyOffice 缓存 key + 文档显示名。
@@ -28,14 +31,17 @@ import java.util.concurrent.atomic.AtomicInteger;
  * #bumpKey()} 让 key 变成「新版本 + 当前落盘内容指纹」,前端收到新 key 后 {@code destroyEditor()} + {@code new
  * DocsAPI.DocEditor(新key)},OO 因 key 变化而重新拉文件、重新转换。详见 design.md §3。
  *
- * <p><b>原子写。</b> {@link #replaceWith(byte[])} 用「临时文件 + {@code Files.move(ATOMIC_MOVE)}」替换磁盘文件,避免
- * OnlyOffice 在文件写到一半时拉取到损坏 docx。受限保存(POI 写)本身不经过本类,但同样建议在 toolkit 侧或应用层做原子替换 —— demo 期 POI
- * 直接覆盖写已可接受,上传路径必须原子。
+ * <p><b>原子写。</b> {@link #replaceWith(byte[], String)} 用同目录唯一暂存文件 + {@code Files.move(ATOMIC_MOVE)}
+ * 替换磁盘文件，避免 OnlyOffice 在文件写到一半时拉取到损坏 docx。聊天保存走 {@code SessionTools.saveAtomically}
+ * （同样采用同目录暂存、重开验证与原子移动），不再直接覆盖写目标文件。
  *
- * <p><b>线程模型。</b> key 版本用 {@link AtomicInteger} 保证自增原子;{@link #replaceWith(byte[])} 的文件替换本身原子。
- * 但「换文件 + bump key」这一对操作<b>不是</b>原子的——由 {@code AgentBridge} / 路由层的串行化 (demo 单对话队列)保证不会并发触发。
+ * <p><b>线程模型。</b> key 版本用 {@link AtomicInteger} 保证自增原子;{@link #replaceWith(byte[], String)}
+ * 的文件替换本身原子。 但「换文件 + 重开句柄 + bump key」这一组操作<b>不是</b>原子的——由路由层统一放在 {@code DemoServer.documentMutex()}
+ * 临界区内执行。
  */
 final class DocSession {
+
+  private static final Logger log = LoggerFactory.getLogger(DocSession.class);
 
   /** 当前磁盘 docx 路径(给 OnlyOffice 拉 + 给 Agent open)。 */
   private final Path currentFile;
@@ -74,6 +80,25 @@ final class DocSession {
     }
   }
 
+  /**
+   * 版本号自增并安全生成新 key：优先用当前文件 SHA-256 前 12 位，指纹读取失败（如瞬时 IO 异常）时降级为唯一随机后缀。
+   *
+   * <p>无论是否读到指纹都会发布一个与旧值不同的新 key（{@code demo-v<版本>-<后缀>}），绝不因指纹失败抛出而沿用旧预览。
+   *
+   * @return 更新后的 {@code currentKey}
+   */
+  String bumpKeySafely() {
+    int nextVersion = keyVersion.incrementAndGet();
+    try {
+      currentKey = buildKey(nextVersion);
+    } catch (IOException e) {
+      String uniqueSuffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+      currentKey = "demo-v" + nextVersion + "-" + uniqueSuffix;
+      log.warn("读取文档指纹失败，使用随机后缀生成新预览 key (version={}): {}", nextVersion, currentKey, e);
+    }
+    return currentKey;
+  }
+
   /** 当前磁盘文件路径(给 /api/doc/file 读取、给 Agent open_docx)。 */
   Path currentFile() {
     return currentFile;
@@ -92,22 +117,40 @@ final class DocSession {
   /**
    * 用给定字节原子替换磁盘文档,并记录新文件名。<b>不</b> bump key(由调用方决定何时 bump,通常紧跟)。
    *
-   * <p>原子替换:先写 {@code current.docx.part},再 {@code Files.move(ATOMIC_MOVE)} 覆盖。 OnlyOffice 在拉取时要么拿到
-   * 旧完整版,要么拿到新完整版,永远不会拿到写一半的损坏文件。
+   * <p>原子替换:在目标同目录用 {@link Files#createTempFile} 创建唯一暂存文件写完整字节，再 {@code Files.move(ATOMIC_MOVE,
+   * REPLACE_EXISTING)} 覆盖。移动失败时尽力删除暂存文件，不留半截 {@code current.docx} 或固定名残留；只有移动成功才更新显示名。
    *
    * @param bytes 新文档字节(用户上传的 docx)
    * @param filename 新文档显示名
+   * @throws IOException 写入或原子移动失败（原目标保持不变）
    */
   void replaceWith(byte[] bytes, String filename) throws IOException {
-    Path tmp = currentFile.resolveSibling("current.docx.part");
-    Files.write(tmp, bytes);
-    Files.move(
-        tmp, currentFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    Path target = currentFile.toAbsolutePath();
+    Path parent = target.getParent();
+    if (parent == null) {
+      throw new IOException("无法确定文档所在目录: " + target);
+    }
+    Files.createDirectories(parent);
+    Path tmp = Files.createTempFile(parent, currentFile.getFileName().toString() + ".", ".part");
+    boolean moved = false;
+    try {
+      Files.write(tmp, bytes);
+      Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      moved = true;
+    } finally {
+      if (!moved) {
+        try {
+          Files.deleteIfExists(tmp);
+        } catch (IOException cleanupError) {
+          log.warn("清理文档替换暂存文件失败: {}", tmp, cleanupError);
+        }
+      }
+    }
     this.filename = filename;
   }
 
   private String buildKey(int version) throws IOException {
-    byte[] bytes = Files.readAllBytes(currentFile);
+    byte[] bytes = readBytes();
     return "demo-v" + version + "-" + shortSha256(bytes);
   }
 

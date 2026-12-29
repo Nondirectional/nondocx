@@ -111,6 +111,9 @@ public final class EvalRunner {
           + "写工具（create/edit/fill）的结果自带质量检查反馈（qualityIssues）——这是提示性信息，"
           + "除非用户明确要求排版规范，无需为它追加修改，也不必再单独调用 validate_document。"
           + "不得调用或寻找 open_docx、close_docx、save_docx 或任何保存工具——保存由系统在结束后自动完成。"
+          + "若 edit_document/fill_template 返回 batch_rolled_back，表示本批已自动撤销且此前成功修改仍在，"
+          + "须重新 read_document 后再决定是否继续；若返回 session_invalidated（会话失效），"
+          + "立即停止一切读写保存并说明未保存内容可能丢失、需重新打开文件。"
           + "完成后调用 review_intent 复审用户期望的修改是否已经达成。若任一工具失败，停止并说明失败。";
 
   private static final String REVIEW_SYSTEM_PROMPT =

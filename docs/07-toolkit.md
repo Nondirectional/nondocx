@@ -90,9 +90,15 @@ this.table = new TableTools(session.sharedSessions(), session.sharedSeq());
 | 工具 | 作用 |
 |---|---|
 | `open_docx` | 打开文件，返回 `docId` 句柄 |
-| `save_docx` | 按 `docId` 保存到 `output_path`（覆盖写） |
-| `close_docx` | 关闭并释放会话（幂等） |
+| `save_docx` | 按 `docId` 安全保存到 `output_path`（同目录暂存+重开验证+原子替换覆盖；失败返回 `save_failed` 且 `data.targetState` 区分 `unchanged`/`unknown`） |
+| `close_docx` | 关闭并释放会话（幂等；同时释放该句柄写入计数与引用快照） |
 | `get_document_overview` | 文档结构概览：正文段落数、正文表格数、body 元素数、section 数 |
+
+**`SessionTools` 的 Java 公共方法（不加 `@ToolDef`，模型不可直接调用）**：
+
+- `public Path saveAtomically(String docId, Path target)`：校验有效句柄后自动创建不存在的父目录（`Files.createDirectories`），调用 core `Document.saveAtomically` 安全落盘并返回绝对 `Path`。保存成功不增加 `generation`、不增加编译器写入计数、不清除可用位置读取快照。失败抛 `DocxIOException`（移动前失败，目标未替换）或 `DocxSaveUncertainException`（移动后结果无法确认，先子类 catch）。
+- `public long compilerWriteCount(String docId)`：只读返回该有效句柄自打开以来的编译器成功写入次数（按句柄隔离、不保存 POI 对象；换代不重置，`closeDocx` 或会话隔离后移除）。句柄不存在或已失效时抛 `IllegalArgumentException`。计数规则见下文「批次恢复与本轮保存事实」。
+- `save_docx` 工具回执：成功 `data` 为绝对路径字符串，message 为 `已保存到 <绝对路径>`（保留原契约）；句柄无效返回 `document_closed`；路径保存失败统一返回 `save_failed`（`retryable=false`），`data` 含 `docId` 与 `targetState`——`DocxSaveUncertainException` 对应 `unknown`（message 提示核对磁盘文件，绝不声称已回滚或原文件未替换），其他未替换失败对应 `unchanged`（附换用支持原子移动目录的建议）。`SessionTools.reopen` 的 Java 契约不变：先从磁盘加载成功再替换，加载失败保留原会话。
 
 ### BodyTools（正文）
 
@@ -216,11 +222,11 @@ check_quality({
 
 | 工具 | 作用 |
 |---|---|
-| `create_document` | Markdown 子集 + 样式 profile 一次性编译整份 docx，**替换** doc_id 会话文档（句柄不变、generation+1） |
-| `read_document` | 整篇文档的紧凑 Markdown 视图，行内格式按 `**粗**`/`*斜*`/`<u>下划线</u>` 回显（粗+下划线为 `**<u>…</u>**`，读回可还原），段落/表格带完整锚点 `<!-- pN@16位小写hex -->`/`<!-- tN@16位小写hex -->`（如 `<!-- p1@7cd41a036b29e50f -->`，同一次读取共享同一读取标识），批注以 `<!-- 批注 pN@… #id [作者]: 内容 -->` 元数据行紧跟被评段落（回复行带 `回复#父id`，标题段落同样输出），页眉/页脚以 `<!-- 页眉: … -->`/`<!-- 页脚: … -->` 元数据行呈现，修订以文档尾 `<!-- 修订 … -->` 元数据行呈现（无修订不输出），与写侧同构（round-trip） |
+| `create_document` | Markdown 子集 + 样式 profile 一次性编译整份 docx，编译成功后才替换 doc_id 会话文档（句柄不变、generation+1，`writeApplied=true`）；编译失败不碰会话/快照/写入计数，发布成功即计一次写入 |
+| `read_document` | 整篇文档的紧凑 Markdown 视图，行内格式按 `**粗**`/`*斜*`/`<u>下划线</u>` 回显（粗+下划线为 `**<u>…</u>**`，读回可还原），段落/表格带完整锚点 `<!-- pN@16位小写hex -->`/`<!-- tN@16位小写hex -->`（如 `<!-- p1@7cd41a036b29e50f -->`，同一次读取共享同一读取标识），批注以 `<!-- 批注 pN@… #id [作者]: 内容 -->` 元数据行紧跟被评段落（回复行带 `回复#父id`，标题段落同样输出），页眉/页脚以 `<!-- 页眉: … -->`/`<!-- 页脚: … -->` 元数据行呈现，修订以文档尾 `<!-- 修订 … -->` 元数据行呈现（无修订不输出），与写侧同构（round-trip）；`data` 额外返回当前 `generation`（与快照一致） |
 | `validate_document` | 复用 10 项质量检查，输出带 `v1/v2` 编号的问题清单（只读，不失效位置锚点） |
-| `edit_document` | 对既有文档应用一批编辑 ops（insert/replace_text/delete/set_style/table.set_cell/table.add_row/tracked.*/footer.set_page_number/header.set_text/comment.add/comment.reply）。位置锚点只接受**本句柄最近一次成功 `read_document` 完整展示**的完整锚点；可预见错误在预检整批拒绝、零写入（`dry_run=true` 与正式调用同一预检）；执行期意外异常可能部分写入。支持 `dry_run`；`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 按段内从左到右全部非重叠命中统一处理 |
-| `fill_template` | mustache 子集数据填充：`{{key}}` 值替换（跨 run 命中）、`{{#key}}…{{/key}}` 条件块、表格模板行按列表复制（保留格式）；正式填充成功（含零命中）会清除位置读取快照 |
+| `edit_document` | 对既有文档应用一批编辑 ops（insert/replace_text/delete/set_style/table.set_cell/table.add_row/tracked.*/footer.set_page_number/header.set_text/comment.add/comment.reply）。位置锚点只接受**本句柄最近一次成功 `read_document` 完整展示**的完整锚点；可预见错误在预检整批拒绝、零写入（`dry_run=true` 与正式调用同一预检，0 备份）；会话入口正式写入前预开内存备用文档，执行期意外失败自动撤销本批返回 `batch_rolled_back`（保留前批成功修改），备份/恢复不可信时隔离会话返回 `session_invalidated`。支持 `dry_run`（`data.writeApplied=false`）；`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 按段内从左到右全部非重叠命中统一处理 |
+| `fill_template` | mustache 子集数据填充：`{{key}}` 值替换（跨 run 命中）、`{{#key}}…{{/key}}` 条件块、表格模板行按列表复制（保留格式）；正式填充前预开一次备用文档，执行异常撤销本次填充返回 `batch_rolled_back`；正式填充成功（含零命中）清除位置读取快照，`data.writeApplied` 标识是否真实写入（仅真实写入计一次 compiler 写入） |
 | `render_preview` | LibreOffice headless 渲染 PDF/PNG（只读；soffice 路径经 `NONDOCX_SOFFICE` 配置，png 为首页） |
 
 **Markdown 子集**：`#`~`######` 标题（可带 `{align=center|left|right|both}` 行尾属性）、段落、
@@ -329,12 +335,69 @@ create_document({
 |---|---|
 | 再次成功 `read_document`（即使内容、`max_chars` 相同） | 替换为新 `viewId` 快照，旧值全部失效（其他句柄不受影响） |
 | `dry_run=true` 成功预演、已知预检拒绝、`read_document` 失败、`validate_document`、预览、保存 | 保留（拒绝不消耗快照；下次使用仍校验对象身份） |
-| 正式 `edit_document` 成功（含无位置写入）、正式 `fill_template` 成功（含零命中） | 清除（不增加 generation，不清除 `RunRef`） |
-| 写入阶段意外异常（可能部分写入） | 清除；返回「可能部分修改」提示，不声称已回滚 |
+| 正式 `edit_document` 成功（含无位置写入）、正式 `fill_template` 成功（含零写入的纯缺键填充） | 清除（正常 edit/fill 不增加 generation、不清除无关 `RunRef`；fill 是否计写入看 `data.writeApplied`） |
+| 执行期失败且已恢复（`batch_rolled_back`） | 清除（随恢复换代 `invalidate` 一并释放快照与旧 resolver；代次 +1，句柄不变） |
+| 写包开始前备份失败（`backup_failed`） | 保留（本批未写入、代次不变；句柄仍可继续使用） |
+| 会话隔离失效（`session_invalidated`） | 随会话条目移除一并清理（`generation` 移除、写入计数移除，旧句柄不可再读写保存） |
 | 成功 `create_document`、`reopen`、`close_docx`（句柄换文档/关闭） | 随 `ReferenceContext.invalidate(docId)` 一并释放；替换前构造失败保留旧文档与旧快照 |
 | full 模式细粒度写、`session.getDocument` 绕过工具直接改 POI | 不强求各入口通知；使用时按当前批次对象身份核对（目标移动/删除/换对象/换格即拒绝） |
 
 **底层 Java 位置入口（兼容保留）**：`MarkdownView.render(Document, int)` 仍输出 `<!-- pN -->`/`<!-- tN -->` 位置编号，`PatchEngine.apply(Document, List<Object>, StyleProfile, boolean)` 仍按位置编号 `pN`/`tN` 解析——二者供**单次调用内自己保证新鲜**的 Java 代码使用，保留原有测试。**禁止**把底层 `render` 出的裸 `pN` 喂给 `CompilerTools.editDocument`（严格入口必拒 `invalid_ref`），也禁止对带 `@` 后缀的锚点走旧入口剥后缀。工具注册路径与 Java 直接调用 `CompilerTools.readDocument`/`editDocument` 都走同一严格契约。
+
+#### 批次失败恢复与本轮保存事实（第三期）
+
+`DocxToolkit.compiler`（`CompilerTools`）的三个写工具（`create_document`、`edit_document`、`fill_template`）对工具调用与 Java 直接调用同一方法提供会话级保护，**不新增工具参数或事务开关**，编译器模式仍为 8 入口（7 普通工具 + 1 只读复审），full 模式仍为 58 入口。
+
+- **边界（哪些路径受保护、哪些保持原边界）**：会话保护只在 `CompilerTools` 层提供，通过把备用/候选 `Document` 换进会话 Map 实现。底层 `PatchEngine.apply`、`PatchEngine.applyFromRead` 六参入口（内部传 `beforeExecute=null`）以及 `TemplateFiller.fill` 直接调用、旧 full 面逐项细粒度工具、调用方直接改 POI `raw()` 都**没有**替换会话树的能力——它们的原有预检仍保证可预见错误零写入，但执行期不可预见的异常仍可能在原树上留下部分写入（本文及历史设计中的旧「可能部分写入」表述仅适用于这些无会话保护的底层路径）。进程崩溃、`OutOfMemoryError` 等 JVM 致命错误、并发外部写入也不在恢复承诺内。
+- **一次预检，只在即将写入时备份**：`PatchEngine` 先一次性规划全部 op + `checkReplyConflicts` 预检；`dry_run=true` 或任一预检失败直接返回（**0 次备份、0 次执行**，`author` 空白判断已与 core 的 `isBlank()` 对齐，全角空格 U+3000 也在预检拒绝）。预检通过后、首次业务写入前才经 `beforeExecute` 回调预开备用文档（内存 `save(OutputStream) → Docx.open(InputStream)` 完整包往返，不写磁盘临时文件、不登记新句柄、预开后尽快释放字节数组）。正式 `edit_document` 全批成功在**原活树上**工作：`doc.raw()` 不变、代次不变、无关 `RunRef` 仍可解析，只清除位置读取快照并关闭未发布的备用树。`author` 返回值保留 `trim()` 整理行为。
+- **成功回执的 `writeApplied`**：`read_document.data` 新增 `generation`；`create_document`/`edit_document` 正式成功与 `fill_template` 成功回执 `data` 均含 `writeApplied`。预演 `writeApplied=false`；正式 `create_document`/`edit_document` 全批成功（含无位置插入、与原值相同样式）为 `true`；`fill_template` 按 `TemplateFiller.FillResult.writeApplied()` 给出——只有确实执行了段落写回（run 创建/赋值/清空）、条件块删段、模板行复制或删行（含空列表删行这种三业务计数为 0 的情况）才为 `true`，纯缺键 warning 无写入时为 `false`（但正式返回成功仍按上表清位置快照）。
+- **`SessionTools.compilerWriteCount` 计数规则**（按句柄隔离，计数不依赖 POI 实例；不通过 `@ToolDef` 暴露）：
+
+| 调用结果 | `compilerWriteCount` 增量 | 位置读取快照 |
+|---|---:|---|
+| `create_document` 完整发布新文档 | +1 | 由换代清除 |
+| 正式 `edit_document` 全批成功 | +1 | 清除 |
+| `fill_template` 成功且 `writeApplied=true` | +1 | 清除 |
+| `fill_template` 成功但只有缺键 warning / 无实际写入 | +0 | 仍清除 |
+| 读取、`validate_document`、预览、`dry_run` 预演、预检拒绝 | +0 | 照上表（预演与预检拒绝保留） |
+| 执行失败且已恢复（`batch_rolled_back`） | +0（前批成功计数保留） | 清除 |
+| 句柄关闭或隔离失效 | 计数移除（`compilerWriteCount` 对该 ID 抛 `IllegalArgumentException`） | 清除 |
+
+**失败回执与阶段（`code` / `data`）**：
+
+| code（`success=false`，均不可无条件重放） | 触发条件与文件/会话状态 | `data` 字段与 message 要点 |
+|---|---|---|
+| `batch_rolled_back`（`retryable=false`） | 备用就绪后业务执行抛 `RuntimeException`（含执行期的 `PatchException` 也按执行失败处理），已成功换入批前内存基准备用树 | `writeApplied=false`、`docId`、`generation`（只 +1）、`phase`（edit 为 `"execute"`、fill 为 `"fill"`），edit 另含 `opIndex`（从 0 计），fill 无 `opIndex`；message 自含 `op[i]`（edit）、「本批已撤销」「之前成功的修改仍在会话中」与「重新 `read_document`」指引（`slimWriteResult` 只透传 `message`），不再写「可能部分修改」 |
+| `backup_failed`（`retryable=true`） | **写包尚未开始**的可确认准备失败，未触碰业务写入，会话与快照仍可安全使用 | `writeApplied=false`、`phase="backup"`、`docId`、当前不变 `generation`；句柄、旧读取快照与前批写入计数保留 |
+| `session_invalidated`（`retryable=false`） | 写包已开始后备份序列化或备用重开失败（POI 写包可能已提交部件，无法确认原内存包安全），或恢复换入/关键会话更新失败 | `writeApplied=false`、`phase`（`"backup"` 或 `"recover"`）、`docId`，**不含可用 `generation`**；句柄从 sessions/代次/引用/写入计数中逐项尽力移除并去重关闭本次相关树，后续读、写、`save_docx` 均不能再用旧 ID。message 明确告知未保存修改可能丢失、需重新打开文件，绝不假报已恢复/已回滚 |
+
+`batch_rolled_back` 示例（`read_document` 后可在 `data` 读到相同新代次）：
+
+```json
+{
+  "success": false,
+  "code": "batch_rolled_back",
+  "message": "op[1] 执行失败，本批已撤销，之前成功的修改仍在会话中。请重新 read_document 后再编辑。",
+  "data": {
+    "docId": "doc-1",
+    "generation": 2,
+    "writeApplied": false,
+    "phase": "execute",
+    "opIndex": 1
+  }
+}
+```
+
+恢复后的寻址规则：`docId` 不变、`generation` 只加 1；旧位置锚点报 `stale_ref`，旧 `expected_generation` 按检查优先级先报 `generation_mismatch`；新 `session.getElementResolver(docId)` 对 SESSION 旧 `RunRef`/段落引用做代次校验（报代次不匹配），`PERSISTENT` 段落引用保持原有按 `w14:paraId` 解析规则；其他句柄完全不受影响。调用方已持有的旧 `Document`/`Paragraph`/`Run`/`raw()` 在恢复后属于已关闭旧树，必须重取。
+
+提交后的质检与回执构造均在写入确认、`writeTracker` 记录和快照清理之后：`qualityPostCondition` 仍为非阻断提示；发布/提交后即使回执渲染或旧树关闭异常，也只退回已确认状态的简短结果，绝不把已落内存/已发布的写入改报「编译失败」或普通失败诱导客户端重试。
+
+**迁移说明（Java 调用方升级指南）**：
+
+- **Java 保存**：原来调用 `tk.session.saveDocx(docId, path)` 的代码签名不变，现在默认走原子路径替换——失败改抛/返回 `save_failed`（工具回执）或 `DocxIOException`/`DocxSaveUncertainException`（Java 方法 `tk.session.saveAtomically(docId, Path)`）。若 Java 业务代码原来直接调用 `doc.save(path)` 且希望保留磁盘原件，改用 `doc.saveAtomically(path)`（要求父目录已存在；流式输出仍需保留 `save(OutputStream)` 的流所有权）。捕获顺序必须先 `DocxSaveUncertainException` 后 `DocxIOException`；前者表示目标状态未知，先核对磁盘不要重试或回写旧内存。
+- **处理 `batch_rolled_back` / `backup_failed`**：收到 `batch_rolled_back` 后，`docId` 不变、`data.generation` 为原值 +1，但旧 `Document` 实例（`raw()` 对应的 POI 树）已关闭并被备用实例替换。Java 调用方必须丢弃持有的旧 `Document`/`Paragraph`/`Run`/`raw()` 引用，通过 `tk.session.getDocument(docId)` 取当前活文档，通过 `tk.session.getElementResolver(docId)` 取新 resolver，调用 `tk.compiler.readDocument(docId, null)` 重新读取（`data.generation` 与新 `viewId` 一致）后再选择新锚点编辑。SESSION 旧 `RunRef`/段落引用在新 resolver 上会因代次不符被拒绝，`PERSISTENT` 段落引用按 `w14:paraId` 解析（若原段无 paraId 仍是 SESSION ref，需重新 `read_document`/`reference`）。`backup_failed` 则句柄与代次不变、无需重读快照即可重试或重读核对。
+- **处理 `session_invalidated`**：旧 `docId` 已从会话移除，`tk.session.getDocument(docId)` 为 `null`，`compilerWriteCount(docId)` 抛 `IllegalArgumentException`，读写保存工具均不可用。不要复用旧 ID 或尝试用内存里残留的旧 `Document` 覆盖磁盘文件；从用户确认过的磁盘文件重新 `openDocx` 获取新句柄，并明确告知用户此前未落盘修改可能已丢失。
+- **safe 保存的文件系统限制**：`saveAtomically` / `save_docx` 需要本地支持 `ATOMIC_MOVE` 且同目录可写的目录；不支持原子移动、跨文件系统挂载、符号链接目标、只读目标会明确失败并保留原文件，不会自动改回普通覆盖。覆盖会替换 inode（硬链接仍指旧 inode，POSIX 权限位保留）；不承诺断电刷盘持久性或多进程并发写安全。
 
 第一期范围预检不变：`replace_text`/`tracked.delete`/`tracked.replace`/`tracked.set_style` 仍按统一非重叠匹配 + core `Paragraph.validateTextRange` 预检（超链接/图片/域/既有修订按段保守拒绝、`rPrChange`、代理对与批注边界限制），整段批注与普通替换组合规则不变。**但同锚点改文本独占拆批规则更新**：同段多个改文本 op 仍提示拆两次 `edit_document`，且因为第一次正式写入会使旧读取快照失效，**两次写入之间必须重新 `read_document`** 并改用新锚点。
 

@@ -2,6 +2,7 @@ package io.github.nondirectional.docx.demo;
 
 import io.javalin.Javalin;
 import io.javalin.http.Context;
+import java.io.IOException;
 import java.nio.file.Path;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,12 +44,17 @@ public final class DemoServer {
   private static final Path WORK_DIR = Path.of("target", "demo-work");
 
   /**
-   * 串行化对话请求的锁。
+   * 文档互斥锁：串行化对话请求与文档切换（重置/上传的磁盘替换、句柄重开、key 更新）。
    *
-   * <p>nonchain Agent 单实例非线程安全(DocxToolkit 注释明确),两次并发 /api/chat 会撞坏内部状态。 demo 场景单人
-   * 演示,用一把全局锁把对话请求串行化最简单可靠。
+   * <p>nonchain Agent 单实例非线程安全(DocxToolkit 注释明确),两次并发 /api/chat 会撞坏内部状态；同时聊天保存与
+   * 文档替换也必须互斥，避免保存到已被替换的句柄或文件。 {@code /api/cancel} 绝不获取本锁，保证取消请求随时可达。
    */
   private static final Object CHAT_LOCK = new Object();
+
+  /** 文档互斥锁（package-private 供测试与路由共用）：返回的就是 {@code /api/chat} 使用的同一把锁。 */
+  static Object documentMutex() {
+    return CHAT_LOCK;
+  }
 
   public static void main(String[] args) throws Exception {
     // 0) DashScope API key(可选:缺失则 Agent 不可用,但预览仍正常)
@@ -144,7 +150,8 @@ public final class DemoServer {
    * URL 编码、长度受限)。工业界 LLM 对话框惯例用 {@code fetch(POST) + ReadableStream} 手动解析 SSE 流——POST body 传消息,响应是
    * SSE 格式。前端 {@code app.js} 实现了这套解析。
    *
-   * <p>后端实现:设置 SSE 响应头后,直接往输出流写 {@code data: {json}\n\n} 帧。 用 {@link #CHAT_LOCK} 串行化 (Agent 非线程安全)。
+   * <p>后端实现:设置 SSE 响应头后,直接往输出流写 {@code data: {json}\n\n} 帧。 用 {@link #documentMutex()} 串行化 (Agent
+   * 非线程安全，且与文档切换互斥)。
    */
   private static void registerChatRoute(Javalin app, DocSession session, AgentBridge agentBridge) {
     app.post(
@@ -163,7 +170,7 @@ public final class DemoServer {
           setupSseResponse(ctx);
           log.info("收到对话: {}", message);
           // 串行化:Agent 非线程安全
-          synchronized (CHAT_LOCK) {
+          synchronized (documentMutex()) {
             agentBridge.runStream(message, ctx, session);
           }
           // runStream 内部 flush 完所有帧后,响应自然结束
@@ -202,13 +209,14 @@ public final class DemoServer {
    *
    * <ol>
    *   <li>{@link DocSession#replaceWith(byte[], String)} 原子替换磁盘文件
-   *   <li>{@link AgentBridge#clearMemory()} 清空 Agent 对话记忆(避免指代旧文档结构)
-   *   <li>{@link DocSession#bumpKey()} 换 OO key,让前端刷新预览
+   *   <li>{@link DocSession#bumpKeySafely()} 换 OO key，使预览 key 先对应新磁盘文件
+   *   <li>{@link AgentBridge#clearMemory()} 关闭旧句柄、清空对话记忆并打开全新句柄
    * </ol>
    *
-   * <p><b>为什么不关旧 docId。</b> 理想做法还应 {@code closeDocx(旧docId)} 释放 POI 句柄,但 AgentBridge 不持有
-   * DocxToolkit 引用。demo 单文档场景,失忆后 Agent 会 open 新 docId,旧句柄泄漏一两个无关紧要(重启即清); 正确性已由 clearMemory 保证。详见
-   * design.md §3.2。
+   * <p><b>互斥与句柄生命周期。</b> 文件字节读取与扩展名/大小校验在锁外完成；进入 {@link #documentMutex()} 后， 「原子替换磁盘文件 → 换 OO key →
+   * 重开句柄与清记忆」 作为一个整体与聊天临界区互斥。返回给前端的 {@code newKey} 直接取本次换 key 的返回值，与该临界区内设置的 {@code
+   * session.currentKey} 完全一致。若文件与 key 已更新但重开句柄失败， 明确返回“文件已替换，但文档句柄重新打开失败”且不残留旧 docId；旧 POI
+   * 句柄不再泄漏，也不会在已关闭的旧 docId 上重建。
    */
   private static void registerDocSwitchRoutes(
       Javalin app, DocSession session, AgentBridge agentBridge, SampleDocSeeder seeder) {
@@ -218,12 +226,33 @@ public final class DemoServer {
         ctx -> {
           try {
             byte[] sampleBytes = seeder.sampleBytes();
-            session.replaceWith(sampleBytes, SampleDocSeeder.SAMPLE_FILENAME);
-            agentBridge.clearMemory();
-            String newKey = session.bumpKey();
+            String newKey;
+            String filename;
+            synchronized (documentMutex()) {
+              session.replaceWith(sampleBytes, SampleDocSeeder.SAMPLE_FILENAME);
+              newKey = session.bumpKeySafely();
+              filename = session.filename();
+              try {
+                agentBridge.clearMemory();
+              } catch (RuntimeException reopenError) {
+                log.error("重置后文档句柄重开失败（文件与 key 已更新）", reopenError);
+                ctx.status(500);
+                ctx.json(
+                    java.util.Map.of(
+                        "ok",
+                        false,
+                        "key",
+                        newKey,
+                        "filename",
+                        filename,
+                        "error",
+                        "文件已替换，但文档句柄重新打开失败：" + reopenError.getMessage()));
+                return;
+              }
+            }
             log.info("已重置为样例文档 (newKey={})", newKey);
-            ctx.json(java.util.Map.of("ok", true, "key", newKey, "filename", session.filename()));
-          } catch (RuntimeException e) {
+            ctx.json(java.util.Map.of("ok", true, "key", newKey, "filename", filename));
+          } catch (IOException | RuntimeException e) {
             log.error("重置失败", e);
             ctx.status(500);
             ctx.json(java.util.Map.of("ok", false, "error", "重置失败:" + e.getMessage()));
@@ -259,13 +288,32 @@ public final class DemoServer {
             return;
           }
           try {
-            // 校验通过:走文档切换原语
-            session.replaceWith(bytes, filename);
-            agentBridge.clearMemory();
-            String newKey = session.bumpKey();
+            // 校验通过:在文档互斥区内走文档切换原语，返回临界区内设置的同一个 key
+            String newKey;
+            synchronized (documentMutex()) {
+              session.replaceWith(bytes, filename);
+              newKey = session.bumpKeySafely();
+              try {
+                agentBridge.clearMemory();
+              } catch (RuntimeException reopenError) {
+                log.error("上传后文档句柄重开失败（文件与 key 已更新）: {}", filename, reopenError);
+                ctx.status(500);
+                ctx.json(
+                    java.util.Map.of(
+                        "ok",
+                        false,
+                        "key",
+                        newKey,
+                        "filename",
+                        filename,
+                        "error",
+                        "文件已替换，但文档句柄重新打开失败：" + reopenError.getMessage()));
+                return;
+              }
+            }
             ctx.json(java.util.Map.of("ok", true, "key", newKey, "filename", filename));
             log.info("已上传文档: {} ({} 字节, newKey={})", filename, bytes.length, newKey);
-          } catch (RuntimeException e) {
+          } catch (IOException | RuntimeException e) {
             log.error("上传保存失败: {}", filename, e);
             ctx.status(500);
             ctx.json(java.util.Map.of("ok", false, "error", "保存失败:" + e.getMessage()));

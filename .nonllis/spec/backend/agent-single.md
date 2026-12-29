@@ -71,39 +71,47 @@ Agent agent =
 
 - Agent registry 含 `view_*`/`read_*`/写工具/`review_intent`（只读复审 SubAgent）/`current_document`。**不含** `save_current_document`/`save_docx`/`open_docx`/`close_docx`——保存是应用层方法，不是 LLM 工具。**不含** toolkit 的规则 `check_quality`（demo 不再 scan 它；toolkit 的 10 项规则作为通用能力保留，供 `view_issues` 等复用）。
 - Agent 先调用 `current_document` 取得当前 `doc_id`，不能猜测路径。
-- **保存代码强制（软警告）**：`AgentEvent.Complete` 时，若本轮 `dirty`，应用层调 `DocumentTools.saveCurrentDocument(cancelled)`——**dirty 即落盘，无质检门控**。意图复审（`review_intent`）为软警告：复审判「未达成」**不拦截保存**，复审结论随 `edit_outcome.qualityReport` 回传供用户判断。
-- **dirty 检测**：写工具的 `AfterToolCall` 把 `dirty` 置 true。只读判定（`isReadonly`）按工具名前缀：`view_`/`read_`/`get_`/`list_`/`search_`/`check_`/`review_` 及精确集合 `current_document`/`describe_capabilities`/`get_subagent_result`/`steer_subagent` 为只读；**未知工具视为写**（安全默认：漏标 dirty 会丢编辑，多标只是浪费一次 flush）。`review_intent` 归只读——复审 SubAgent 不改文档。
+- **保存代码强制（软警告，第三期改为按成功写入事实判定）**：`AgentEvent.Complete` 是正常保存的唯一入口。轮末先确认当前会话有效（当前 `docId` 与轮首一致且 `session.getDocument(docId) != null`），未取消时仅当「其他写工具曾置保守 `otherWriteDirty` **或** 当前 `session.compilerWriteCount(docId) > 轮首计数`」才调用 `DocumentTools.saveCurrentDocument(false)` 落盘一次——**无质检门控**，复审未达成不拦截保存，复审结论随 `edit_outcome.qualityReport` 回传。保存走原子路径替换（见下文「原子保存」），禁止回退到截断覆盖。预演、预检拒绝、已恢复失败批次、纯缺键无写入填充、纯只读均不单独触发保存；前批成功写入的事实不被后续失败清除。
+- **dirty 检测与 `writeIssue`**：只读判定（`isReadonly`）按工具名前缀：`view_`/`read_`/`get_`/`list_`/`search_`/`check_`/`validate_`/`review_`/`render_` 及精确集合 `current_document`/`describe_capabilities`/`get_subagent_result`/`steer_subagent` 为只读；**未知工具视为写**。`isReadonly` 同时服务于 `beforeToolCall` 取消拦截（取消后 block 一切非只读写工具，含 `edit_document`）与结果瘦身。`afterToolCall` 中 `create_document`/`edit_document`/`fill_template` 三个 compiler 写工具**不再**无条件置 `otherWriteDirty`，改看会话 `compilerWriteCount` 增量；其余非只写工具（full 细粒度写、未知工具）仍保守置 `otherWriteDirty=true`（full 可能部分成功）。同时从**精简前**的 compiler 原始回执解析记录 `writeIssue`：解析失败累计为 `unknown`（`unknown` 优先于 `failed`），解析出失败置 `failed`，后续成功/预演不清除。禁止用 `generation`、`changed.size()`、模板业务计数、`ToolEnd` 文案或瘦身后的字符串决定保存。
 - **只读复审 SubAgent 构造**：`registerSubAgent("review_intent", ...)` 的 `toolRegistry` 必须**仅 `scan(toolkit.view)`**——不 scan 任何写工具、不 scan 任何含 save 的类、不注册嵌套 SubAgent。这是 spec 允许例外的物理保证，须有测试断言。
-- 无"漏调 check 兜底"：复审为软警告，不拦截保存，故 `dirty` 时无论是否调过 `review_intent` 都直接落盘；复审结论缺失只是 `qualityReport` 为空。
+- 无"漏调 check 兜底"：复审为软警告，不拦截保存，故判定本轮需保存时无论是否调过 `review_intent` 都直接落盘；复审结论缺失只是 `qualityReport` 为空。
 - SSE 使用 `edit_outcome` 帧返回权威成败状态（`status`: `noop`/`saved`/`rolled_back`/`cancelled`）；`doc_changed` 仅在服务端保存成功后发送。
 - `trace` 保留 Agent 的工具 `tool_start`/`tool_end`（单 Agent 下写工具事件直接可见，可观测性优于 SubAgent 模式）。
 
 ### 4. Validation & Error Matrix
 
-| 条件 | 服务端行为 |
+| 本轮事实（服务端结构化状态，禁止按 `error` 中文关键词分支） | 文件、会话与帧行为 |
 |---|---|
-| Agent 只调只读工具（咨询） | `dirty=false`，`Complete` 发 `edit_outcome.status=noop`，零写入 |
-| 写工具成功 + 复审达成 | `Complete` flush 落盘，`status=saved`，发 `doc_changed`，复审结论随 `qualityReport` 回传 |
-| 写工具成功 + 复审判未达成 | **仍落盘**（软警告），`status=saved`，复审结论（未达成 + 差异）随 `qualityReport` 回传供用户判断 |
-| 写工具成功 + 漏调 `review_intent` | 仍落盘（无门控），`status=saved`，`qualityReport` 为空 |
-| 收到取消 | `BeforeToolCall` block 后续写工具，`Complete` 时 `reopen` 回滚，`status=cancelled` |
-| 保存失败（IO 等） | `reopen` 回滚，`status=rolled_back` |
+| 纯只读、纯预演、纯预检拒绝、已恢复的纯失败批次、纯缺键无写入填充（本轮无成功写入且会话有效） | 保存 0 次、不重开、不换 key：发 `edit_outcome`（`status=noop`, `changed=false`, `writeIssue` 按回执记录） |
+| 有成功写入（含前批成功 + 后批拒绝/已撤销；含无位置插入、空列表删行）+ 复审达成/未达成/缺席 | `Complete` 保存 1 次（软警告门控不存在），原子替换成功后先更新 `currentKey` 再发一个 `edit_outcome`（`status=saved`, `changed=true`, `writeIssue`）和一次 `doc_changed`；混合结果 `writeIssue=failed` 提示仅成功部分已保存 |
+| 句柄失效（`docId` 变化/为空、`getDocument` 为 null、计数读取失败） | 禁止保存，清理失效句柄并置 `docId=null`，发 `error`（说明会话不可用与未保存风险），随后 `done`；**不发 `edit_outcome` 或 `doc_changed`**，下轮须重新 `openCurrentDocument` 后才运行 Agent |
+| 保存决定前已取消（含首次写入前取消） | 后续写工具被 `BeforeToolCall` block；已有写入/未确认写入则从磁盘原件重开，重开成功发 `edit_outcome`（`status=cancelled`, `changed=false`），无刷新；无需重开时直接发 `cancelled`；重开失败则清理句柄发 `error`（不得声称已回滚） |
+| 已知未替换保存失败（`DocxIOException`/`SaveOutcome` 非 uncertain 失败） | 尝试从磁盘重开丢弃本轮未保存写入：重开成功 → `edit_outcome`（`status=rolled_back`, `changed=false`）、旧 key 不变、无 `doc_changed`；重开失败 → 清理句柄发 `error`，不谎称已回滚 |
+| 移动结果未知（`DocxSaveUncertainException` / `SaveOutcome.uncertain` / 保存器未预期异常） | 标为结果未知、停用当前内存句柄（`closeDocx` 内存对象、`docId=null`），禁止自动重试或用旧内存覆盖目标，发 `error` 提醒核对磁盘与预览版本，不发 `doc_changed` |
+| Agent 在 `Complete` 前异常退出 | **不在 `finally` 保存**：未写入直接发 `error`；有待保存/未知写入则尝试重开原件（成功说明已恢复，失败清理句柄说明恢复失败），随后尽力发 `done` |
+| 文件已替换后发生 key/日志/SSE/`agent.run` 返回异常或重复 Complete | 维持已确认保存事实，以 `turnId`+完成标记幂等，不二次保存、不重开回滚，尽力提示刷新方式；`finally` 只清理本轮上下文并尽力发 `done` |
 
-> 复审不产生 `rolled_back`：复审为软警告，无论结论如何都落盘。`rolled_back` 仅由取消或保存失败触发。
+> 进入轮末时采样一次取消状态；一旦决定进入保存，`saver` 收到 `cancelled=false`，此后迟到的取消不能撤销已开始保存或把 `saved` 覆盖成 `cancelled`。
+>
+> `edit_outcome` 兼容字段为 `turnId / status / changed / qualityReport / error`，另增可选 `writeIssue`（`none`/`failed`/`unknown`，老回放缺省按 `status` 与 `changed` 理解）。**仅 `status=saved` 的 `changed=true`**。`status` 仍只有 `noop`/`saved`/`rolled_back`/`cancelled` 四值；结果未知/恢复失败/句柄失效使用 `error` 帧而非伪造四值状态。一次完成最多一个 `edit_outcome`、最多一次保存、最多一次 `doc_changed`。
 
 ### 5. Good / Base / Bad Cases
 
 - Good：用户请求"在文档开头添加居中标题"，Agent 调 `current_document` → `insert_paragraph(body_index=0, heading_level=H1, alignment=CENTER)` → `review_intent`（复审 SubAgent 读文档对比请求）；循环结束，应用层 flush 落盘，复审结论随 `edit_outcome` 回传。
-- Base：用户询问文档有几段，Agent 只调用 `view_stats`，`dirty=false`，不触发 flush、不触发复审。
+- Base：用户询问文档有几段，Agent 只调用 `view_stats`，本轮无成功写入，不触发落盘、不触发复审。
 - Bad：给 Agent 注册 `save_docx`/`save_current_document` 工具；给 `review_intent` 的 toolRegistry scan 任何写工具；恢复会编辑/保存的 SubAgent 委派层、计划/分派/提交。
 
 ### 6. Tests Required
 
-- 单元测试：`saveCurrentDocument` dirty 即落盘（无质检门控）；取消拒绝保存；重新打开后未保存改动不存在；save 不暴露为工具。
-- dirty 检测测试：只读前缀（含 `review_`）不置 dirty；写工具置 dirty；未知工具视为写（安全默认）。
+- 单元测试：`saveCurrentDocument` 被轮末调用时无质检门控走原子保存；取消拒绝保存；重新打开后未保存改动不存在；save 不暴露为工具。
+- 保存判定测试：只读前缀（含 `review_`）只读；compiler 三写工具不直接置 `otherWriteDirty`（看 `compilerWriteCount` 增量）；full/未知写工具置 `otherWriteDirty`（安全默认）。
 - 结果瘦身测试：写工具结果瘦身为一行确认（不回显 data）；复审结论摘要截断 + note 存档提示；`parseVerdict`/`summarizeReview` 三态解析。
 - **只读复审 SubAgent 不变量测试**：断言 `review_intent` 的 ToolRegistry 仅含 `view_*`（不含任何写/保存工具）——这是 spec 允许例外的物理保证。
-- `edit_outcome` status 派生测试：noop/saved/rolled_back/cancelled 矩阵；取消优先；复审未达成不进 rolled_back。
+- `edit_outcome` status 派生测试：noop/saved/rolled_back/cancelled 矩阵；取消优先（仅在进入保存前采样生效）；复审未达成不进 rolled_back。
+- 批次隔离与恢复测试（第三期）：R1 第二条已建空段后中断（保留甲、无乙/空段/新批注/修订/关系残留，`batch_rolled_back`、代次 +1）、R2 U+3000/空格/制表符 author 预演与正式均预检拒绝且备份 0 次快照保留、R3 模板 `toString()` 异常恢复、R4 空列表删行 `writeApplied=true` 而纯缺键 false 且清快照；复杂正文 `rPr`/修订类型与作者/接受拒绝投影/关系目标/批注正文与线程扩展 ID 对比独立基准副本。
+- 故障注入与生命周期测试：写包前 `backup_failed`（会话可用）、写包开始后与备用 `open` 失败 `session_invalidated`（禁止保存不可信文档）、恢复换入 `merge`/`invalidate` 抛错时去重各关一次并隔离、`close` 清理异常不推翻已确认结果、回执/质检异常不改报已提交写入失败；`read_document.data.generation` 一致，恢复后旧 SESSION ref 代次拒绝、PERSISTENT 段落按 paraId、另一句柄不受影响。
+- 安全路径保存测试：`saveAtomically` 写入部分字节/关流/重开验证/权限复制/不支持原子移动/移动前未替换失败均保留原字节且首次目标不出现、暂存清理（清理失败进 suppressed）；模拟移动已生效后抛错抛 `DocxSaveUncertainException` 且不回写旧内存；同路径覆盖与首次保存可重开、旧 `save` 流所有权不变。
+- 轮末与并发/前端测试：覆盖轮末状态表全部行与重复 Complete 幂等（真实 toolkit + 临时 DOCX + 计数保存器 + 内存帧接收器）、门闩验证上传/重置与聊天互斥且 `cancel` 免锁、A1 真实批次恢复后 demo 自动保存重开只见初稿+甲；Node `vm` 伪造 SSE 回放核对 noop、混合成功、unknown、取消、回滚与保存后异常在实时与回放文案一致。
 - 集成测试：真实 VLLM 单 Agent 直接调写工具 + `review_intent`（不再有 `invoke_subagent`），临时 docx 第一段为"项目周汇报"且居中。
 
 ### 7. Wrong vs Correct
@@ -123,7 +131,7 @@ ToolRegistry tools = new ToolRegistry().scan(documentTools).scan(toolkit.view)
 tools.registerSubAgent("review_intent", "...")
     .toolRegistry(new ToolRegistry().scan(toolkit.view))  // ✓ 只读
     .systemPrompt(REVIEW_PROMPT).llm(llm).build();
-// documentTools.saveCurrentDocument() 是普通方法（无 @ToolDef），由 AgentEvent.Complete 触发，dirty 即落盘。
+// documentTools.saveCurrentDocument() 是普通方法（无 @ToolDef），由 AgentEvent.Complete 轮末写入事实判定触发，内部原子保存、无质检门控。
 ```
 
 ## Convention: 保存不是 LLM 职责
@@ -134,18 +142,47 @@ tools.registerSubAgent("review_intent", "...")
 
 单 Agent 持久记忆窗口（`MessageWindowChatMemory`，按条数淘汰不按 token）会被写工具结果/复审结论撑爆。SubAgent 的"无记忆"曾是天然 GC 边界，回归后必须手动重建等价机制：
 
-- **α 写工具瘦身**：写工具（insert/replace/delete body、table、修订等）的 `AfterToolCall` 把结果改写为一行确认（"✓ insert_paragraph：已插入"）。LLM 刚写完，不需回显全文。**精确边界（`AgentBridge.slimWriteResult`）**：它只输出 `✓/✗ + tool + "：" + parsed.message()`，**丢弃 `code`、`data` 与 `suggestion`**（`ToolResultRenderer` 的 `message` 字段不含尾附的 `[code]` 也不含 `suggestion`）。因此编译器严格入口（`edit_document` 等）所有**预检拒绝**的 `message` 本身必须自含：`op[i]` 与失败锚点/批注 `#id`、原因、「文档未被修改」承诺以及恢复办法（如「重新 `read_document` 按内容选完整锚点」），**禁止**把恢复指引只放进 `suggestion` 或 `data`；执行期意外异常消息则必须写「可能部分修改」而不得含「未被修改」。
+- **α 写工具瘦身**：写工具（insert/replace/delete body、table、修订等）的 `AfterToolCall` 把结果改写为一行确认（"✓ insert_paragraph：已插入"）。LLM 刚写完，不需回显全文。**精确边界（`AgentBridge.slimWriteResult`）**：它只输出 `✓/✗ + tool + "：" + parsed.message()`，**丢弃 `code`、`data` 与 `suggestion`**（`ToolResultRenderer` 的 `message` 字段不含尾附的 `[code]` 也不含 `suggestion`）。因此编译器严格入口（`edit_document` 等）所有**预检拒绝**的 `message` 本身必须自含：`op[i]` 与失败锚点/批注 `#id`、原因、「文档未被修改」承诺以及恢复办法（如「重新 `read_document` 按内容选完整锚点」），**禁止**把恢复指引只放进 `suggestion` 或 `data`。会话保护入口执行期失败若已成功恢复，`batch_rolled_back` 的 `message` 必须自含「本批已撤销」「之前成功的修改仍在会话中」与「重新 `read_document`」指引（**不得**写「可能部分修改」）；`session_invalidated` 的 `message` 必须说明会话已失效不可继续读写保存、此前未保存修改可能丢失、需重新打开文件（不得谎报已恢复或原句柄可用）。底层无会话保护路径（直接 `PatchEngine.apply` 等）的执行期异常才仍按「可能部分修改」口径处理。
 - **β note 隔离**：`review_intent` 复审结论原文挂 `Message.note("review_report", 全文)`（`llmVisible=false`：不占窗口、不喂 LLM），紧凑摘要（`summarizeReview`：三态 + 截断 diff）作真工具结果喂 LLM。
 - **读工具保持全量**：`view_*`/`current_document` 的输出是 LLM 推理的必要输入，不瘦身。
 
 `Message.note` 的约束：`llmVisible=false` 意味着 LLM 看不到它，只能用于"给 UI/应用层重放但不喂 LLM"的数据。LLM 要据之推理的内容**必须**是真 tool result。
+
+## Convention: 编译器批次恢复、写入计数与安全路径保存
+
+### 1. 三个完成时点不可混同
+
+① **批次进入会话**（`edit_document`/`fill_template` 成功或 `create_document` 发布成功，内存已改但未落盘）→ ② **本轮决定保存**（`AgentEvent.Complete` 时确认句柄有效、未取消且 `otherWriteDirty || compilerWriteCount > 轮首计数`）→ ③ **磁盘目标已替换**（同目录 `ATOMIC_MOVE` 返回）。`generation`（活实例代次）、`viewId`（读取标识）、`compilerWriteCount`（会话成功写入计数）、OnlyOffice `currentKey`（磁盘版本）各自演进：正常 `edit`/`fill` 成功不增 `generation`；恢复换入增 `generation` 不增 `compilerWriteCount`；保存不增 `generation` 也不增 `compilerWriteCount`。
+
+### 2. `CompilerTools` 保护边界与 `BatchRecovery` 所有权
+
+- 保护 `DocxToolkit.compiler` 及直接 `new CompilerTools(...)` 的 `editDocument`（5 参）/`fillTemplate`（3 参）/`createDocument`。工具参数与入口数不变（compiler 8、full 58），`editDocument`/`fillTemplate` **不加事务开关参数**。
+- 预检通过且非 `dryRun` 才调 `beforeExecute`（正式 `edit` 备份至多 1 次；预演/预检拒绝备份 0 次，`dryRun` 连回调都不传）。`fill_template` 在调 `TemplateFiller.fill` 前 `prepare()` 一次（不预跑填充、不二次求值 `toString()`）。
+- 备用树来自批前内存 `save(OutputStream) → Docx.open(InputStream)` 完整包往返（不写磁盘文件、不占新句柄、打开后尽快释放字节数组），不是只读主文档 XML，也不从磁盘原文件重开（否则会丢甲批未保存成功修改）。恢复基准是内存 DOCX 语义，**禁止**只比 `text()` 或 ZIP 字节相等。
+- `BatchRecovery` 每次工具调用最多一个实例，跟踪 `standby`/`handedOff`/`writeStarted`：成功后 `discardStandby` 只关未移交备用树（不碰会话活树）；恢复成功经 `replaceSessionDocument` 移交所有权（此后 `BatchRecovery` 绝不再关 `standby` 或已被 `replaceSessionDocument` 关闭的 `original`）。`replaceSessionDocument` 只在最后一步关旧树并吞 `close` 异常，前序 `sessions`/`generations`/`references` 异常向外抛——因此其抛错意味着旧树尚未由它关闭，调用方可在 `invalidateSession` 隔离时按身份去重各关一次。
+- 异常三分支（均 `writeApplied=false`）：写包前失败 `backup_failed`（`phase="backup"`，保留句柄/代次/快照/计数）；写包已开始或备用 `open` 失败 `session_invalidated`（`phase="backup"`，不执行业务写、隔离句柄）；备用就绪后业务失败恢复成功 `batch_rolled_back`（edit `phase="execute"` 带 `opIndex`，fill `phase="fill"` 不带 `opIndex`，`generation` 原值 +1，`writeTracker` 保留前批计数），换入/关键更新失败 `session_invalidated`（`phase="recover"`，data **不含 `generation`**）。
+- `create_document` 先完整编译候选文档，成功后只调一次 `replaceSessionDocument`、计一次写入；候选未发布由创建方关闭。编译失败不改代次/快照/计数；发布后的回执/质检/旧树关闭失败不得改报「编译失败」——三个写工具都把提交后回执构造放在已确认写入与计数之后并做简短已确认结果兜底，避免客户端重试已写入批次。
+
+### 3. Java 与工具的安全路径保存
+
+- `Document.saveAtomically(Path)`：父目录须已存在（不替调用方建目录）；拒绝符号链接/目录/非普通文件/只读目标（POSIX 检查写权限位）；同目录 `createTempFile` → 写并关闭本方法流（`TrackingOutputStream` 捕获 POI 可能吞掉的首次流 `IOException`）→ `Docx.open(temp)` 重开验证并关闭 → POSIX 覆盖复制原权限位 → `Files.move(ATOMIC_MOVE, REPLACE_EXISTING)`。移动成功后不再做任何会让保存改报失败的操作。
+- 移动前故障、明确未替换（`MoveNotAppliedException`）和 `AtomicMoveNotSupportedException` 抛普通 `DocxIOException`；移动抛其他异常且无法确认目标状态抛 `DocxSaveUncertainException`（继承 `DocxIOException`，catch 先子类）。暂存清理异常以 `addSuppressed` 附在主异常上（主异常类型不变）；绝不删除 `target`、绝不先删后写或退回截断复制。
+- `SessionTools.saveAtomically(String, Path)`（Java 公共方法、无 `@ToolDef`）负责建父目录并返回已确认绝对 `Path`；`SessionTools.saveDocx` 默认调它并保留原参数与成功 `已保存到 <绝对路径>` 回执，失败返回 `save_failed`：`unknown` 带 `data.targetState="unknown"`，其余带 `"unchanged"`。demo `DocumentTools.saveCurrentDocument` 直接调 Java 方法构建 `SaveOutcome`（不按回执字符串判保存成败）；`EvalRunner` 仍走 `save_docx` 生成结果文件（不套用 demo 的 dirty 决策）。
+- 文件系统限制必须写进 Javadoc/文档：原子替换改变文件身份（inode），硬链接仍指旧 inode；不通用保证 ACL/所有者/扩展属性（POSIX 权限位保留）；不支持原子移动明确失败；不承诺断电刷盘持久性、多进程并发争用或磁盘替换与客户端通知原子完成。
+
+### 4. demo 会话与锁纪律
+
+- 放弃整轮/取消/已知失败回滚必须确认从磁盘恢复成功（`reloadCurrentDocumentFromDisk` 返回 true）才发 `cancelled`/`rolled_back` 或说明已恢复；`SessionTools.reopen` 失败时 demo 额外 `closeDocx` 并置 `docId=null`，下轮经 `openCurrentDocument` 开全新 ID，**禁止**在已删除代次的旧 ID 上重建或保留半重开树。`current_document` 同时检查 `docId != null` 与 `getDocument(docId) != null`。
+- `DemoServer.documentMutex()`（即聊天 `CHAT_LOCK`）同时保护 `/api/chat` 与上传/重置的「`replaceWith` → 换 key → `clearMemory`（关旧句柄+开新句柄）」；`/api/cancel` **绝不**获取该锁。`runStream` 自身也在该锁内执行（可重入），开头发现无有效句柄时先打开全新句柄，失败发 `error`+`done` 停止本轮。
+- 保存成功先记下 `finalized`/`savedToDisk` 事实，并在任何 `emit` 之前调 `session.bumpKeySafely()` 更新 `DocSession.currentKey`（指纹读取失败用版本号+唯一短后缀并记 SLF4J warn，不抛异常沿用旧 key）。之后的发送异常单独吞掉记录日志，不触发二次保存或回滚。
+- `app.js` 的 `isReadonlyTool` 与后端 `AgentBridge.isReadonly` 保持一致；`edit_outcome` 权威文案由纯函数按 `status`+`writeIssue` 派生，实时 `handleSseFrame` 与回放 `replayTrace` 共用 `reduceTimelineEvent`。
 
 ## Convention: 取消真相（prompt 诚实 + SSE 系统帧）
 
 单 Agent 文本流式、不可事后改写。取消竞态下 Agent 可能流式输出"已完成"。应对分两层：
 
 - **① prompt 诚实**：`BeforeToolCall` block 消息含强指令"禁止声称已完成/已保存"（概率性改善）。
-- **② SSE 系统帧**：`edit_outcome` 帧由服务端状态（`dirty/saved/cancelled`）钉死 `status`，前端**以帧为准**渲染成败口径，Agent 文本仅作辅助（确定性）。
+- **② SSE 系统帧**：`edit_outcome` 帧由服务端轮末结构化事实钉死 `status` 与 `writeIssue`，前端**以帧为准**渲染成败口径，Agent 文本仅作辅助（确定性）。
 
 这是原 `correctSubAgentResult`（JSON 矩阵改写）的合理下沉：从"事后改写工具结果"→"前端按系统帧渲染口径"。净简化。
 
@@ -329,15 +366,14 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
     故同批先插段后改/删原目标命中批前对象；`table.set_cell` 另核读时行列（读时越界 `invalid_argument`）、投影可写格非 null（补白/额外列 `invalid_argument`）
     与当前 `cell.raw() == expectedRaw`（读后删行/换格 `stale_ref`）。
   - 快照失效矩阵：再次成功 `read_document` 替换（其它句柄不变）；`dry_run=true` 成功、已知预检拒绝（`PatchException`）、读失败、
-    `validate_document`、预览、保存、`create_document` 失败**保留**；正式 `edit_document` 成功（含仅无位置 op）与正式 `fill_template` 成功
-    （含零命中 `placeholdersFilled==0`）**清除**位置快照（不清 generation 与 `RunRef`）；写入期意外 `RuntimeException` **清除**位置快照；
-    成功 `create_document`/`reopen`/`close_docx` 经既有 `references.invalidate(docId)` 钩子释放（无需改 `SessionTools`/`ToolkitToolContext`）。
+    `validate_document`、预览、保存、`create_document` 编译/发布前失败、写包前 `backup_failed` **保留**；正式 `edit_document` 成功（含仅无位置 op）与正式 `fill_template` 成功
+    （含零写入纯缺键填充）**清除**位置快照（正常成功不清 generation 与无关 `RunRef`）；业务执行失败且已恢复（`batch_rolled_back`）经恢复换入 `replaceSessionDocument` **清除**快照、旧 resolver 并将代次 +1；
+    会话隔离失效（`session_invalidated`）随 `invalidateSession` 清理整个句柄快照/引用/代次/写入计数；成功 `create_document`/`reopen`/`close_docx` 经既有 `references.invalidate(docId)` 钩子释放。
     `expected_generation` 传对不能跳过快照与身份校验；句柄不存在 `document_closed` 与显式代次错误 `generation_mismatch` 优先于锚点检查。
   - **错误码结构化**：`PatchException` 携带 `ToolResultCode code()`（默认旧构造器 `INVALID_ARGUMENT`，`CompilerTools` 用 `e.code()` 组包，
-    **禁止解析中文消息判码**）：缺必填锚点/未知 op/读时坐标越界/普通业务预检/无位置误带非空 `anchor`/回复结构或同批冲突 → `invalid_argument`；
+    **禁止解析中文消息判码**）：缺必填锚点/未知 op/读时坐标越界/普通业务预检（含 `author` 经 `trim()` 整理后 `isBlank()` 拒绝全角空格 U+3000）/无位置误带非空 `anchor`/回复结构或同批冲突 → `invalid_argument`；
     裸值/格式错/当前 viewId 未展示 → `invalid_ref`；段表类型错 → `ref_type_mismatch`；无快照/旧读/跨句柄/跨独立 toolkit 同名 `docId` 或身份/代次变 → `stale_ref`。
-    预检失败 `CompilerTools` 返回 `ToolResult.fail(e.code(), msg + "（已拒绝，文档未被修改）")` 且保留快照；执行期 `RuntimeException` 清快照并返回
-    「patch 执行异常（文档可能被部分修改，建议 read_document 核对）」——只在预检拒绝承诺未修改。
+    预检失败 `CompilerTools` 返回 `ToolResult.fail(e.code(), msg + "（已拒绝，文档未被修改）")` 且保留快照（`beforeExecute` 未运行、备份 0 次）；`PatchEngine` 执行循环内的业务 `RuntimeException` 包装为 `PatchEngine.PatchExecutionException`（携带 0 起始 `opIndex` 与 cause，`PatchException` 只代表预检），由 `CompilerTools` 捕获后走备用恢复返回 `batch_rolled_back`（或换入失败 `session_invalidated`），不再向会话调用者返回「文档可能被部分修改」。
   - **无位置操作**：`insert` 的 `position=start/end`（省略 `position` 为 `end`；显式传 `position=""` 属未知位置报 `invalid_argument` 以防误追加）、
     `footer.set_page_number`、`header.set_text`、`comment.reply` 可不先读单独执行，省略 `anchor`（null 或 trim 后空白视为省略）；
     严格入口误带非空 `anchor` 报 `invalid_argument`（提示移除或用 `before/after`）。但正式写入成功后仍清除位置快照。
@@ -353,8 +389,8 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
   （超链接、图片、域、既有 ins/del 修订标记段落按段保守拒绝即使目标在链接旁；目标带 `rPrChange`、
   越界、拆代理对、跨批注锚点边界或非纯 `w:t` 切片节点也拒绝）。任一可预见失败转抛 `PatchException`
   （消息含 `op[i]`、锚点与中文原因；结构化 code 见上条）且**零写入**，`dry_run=true` 与正式调用共用同一预检。前序合法 op（如先 insert 段落后改超链接段）也
-  不会执行。执行期不可预见异常按「文档可能被部分修改」上报并清快照，**不得**伪装成「未被修改」——
-  `PatchEngineTest#atomicPreflightFailureLeavesDocumentUntouched` 及超链接零写入回归测试锁死。
+  不会执行。**会话层（`CompilerTools`）**对预检通过后的执行期意外异常以批前预开备用文档恢复（`batch_rolled_back`，承诺的是「本批已撤销恢复且前批成功修改仍在」而非原树未动）或会话隔离（`session_invalidated`）；**底层直接调用** `PatchEngine.apply` / 6 参 `applyFromRead`（`beforeExecute` 为 null）因无法替换会话树，仍保留原预检零写入但执行期异常可能在调用方原树留下部分写入的边界——
+  `PatchEngineTest#atomicPreflightFailureLeavesDocumentUntouched` 及超链接零写入回归测试锁死预检层。
 - **同锚点改文本独占与非重叠统一匹配**（P2 续，2026-12-29 更新）：`replace_text` 与 `tracked.*`
   （含 `tracked.set_style`）每批 ops 里对同一段落锚点至多一个改文本/格式独占 op（第二个认领者整体拒绝，
   提示拆两次 `edit_document`，且因第一次正式写入会使读取快照失效，**两次正式写入之间必须重新 `read_document` 并改用新完整锚点**；`tracked.insert` 也独占）。
@@ -445,8 +481,8 @@ check 捕获了它。仅靠 ref 校验无法阻止模型主动选正文索引，
   **允许同批**：同根多回复（`"3"` 与 `"#3"` 可同批回同一根）、异段/异格 `delete` 或 `set_cell`、同格**第二段**父批注的回复（首段不含父起点）、
   父锚点保留且符合第一期范围规则的 `replace_text` 普通范围替换（执行时再定位父锚点）。
   执行期调 core `Comments.reply`（`Comments.reply` 本身支持多级回复与单元格段落，编译器层只限制根批注；`read_document` 不观测单元格批注行但已知 `comment_id` 可回），
-  `changed` 记 `comment#<id>`。未知运行期异常不包装成预检失败，走执行期「可能部分修改」分支并清快照。
-- **fill_template 的重写策略**（P2 收尾，2026-10-30；2026-12-29 补快照失效）：模板填充**正式成功（含零命中 `placeholdersFilled==0`）或执行期异常**都清除当前句柄位置读取快照（不清 `RunRef`/不增代次）；`data` 空等预检失败保留快照。跨 run 占位符按 `paragraph.text()`
+  `changed` 记 `comment#<id>`。未知运行期异常不包装成预检失败，在 `CompilerTools` 会话入口走执行期备用恢复（`batch_rolled_back`）或隔离（`session_invalidated`）分支；底层直接调用路径保留原执行期异常边界。
+- **fill_template 的重写策略与写入标记**（P2 收尾，2026-10-30；2026-12-29 第三期补批次恢复与 `writeApplied`）：模板填充在句柄、`expected_generation` 与非空 `data` 检查通过后、调用 `TemplateFiller.fill` 前准备一次备用文档。正常返回（含零命中 `placeholdersFilled==0` 或纯缺键零写入）**清除**当前句柄位置读取快照（正常成功不清 `RunRef`/不增代次）；执行期 `RuntimeException` 走备用恢复 `batch_rolled_back`（`phase="fill"`、无 `opIndex`、代次 +1、清快照）或恢复失败 `session_invalidated`；`data` 空等入参预检失败 0 备份并保留快照。`FillResult.writeApplied()`/`data.writeApplied` 从实际写分支记录（`removeParagraph`、`removeRow` 含空列表删行、`copyRowTo`、`rewriteParagraphText` 实际 run 创建/赋值），纯缺键无写入为 `false`；只有 `writeApplied=true` 才使 `compilerWriteCount` +1，但快照清除不依赖它。底层 `TemplateFiller.fill` 直接调用不带会话恢复能力。跨 run 占位符按 `paragraph.text()`
   合并命中后，重写用「首 run 承载全文、其余 run 清空」——**不要**删光重建单 run：重建要克隆
   样式，而 `Run.font()` 写侧是四槽同写，会把西文字体名写进 eastAsia 槽污染中文。表格模板行
   复制必须走 core `Table.copyRowTo`。缺 key 的占位符**保留原样 + warning**（模型可补数据

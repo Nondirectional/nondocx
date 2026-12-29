@@ -3886,6 +3886,320 @@ class PatchEngineTest {
     return out;
   }
 
+  // ==================== 第三期 A1：author 空白预检与执行边界 ====================
+
+  @Test
+  void authorPreflightRejectsBlankIncludingIdeographicSpaceAtomically() {
+    List<String> badAuthors = List.of("\u3000", " ", "\t", "\u3000 \t");
+    for (String badAuthor : badAuthors) {
+      for (int kind = 0; kind < 6; kind++) {
+        try (Document doc = sample()) {
+          String rootId = doc.paragraph(1).addComment("审", "根批注").id();
+          ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+          String token = "p0@" + rs.viewId();
+          String bodyBefore = doc.raw().getDocument().getBody().xmlText();
+          int commentsBefore = doc.comments().list().size();
+          int trackedBefore = doc.trackedChanges().list().size();
+
+          Map<String, Object> legacyBad = switchAuthorOp(kind, badAuthor, "p0", rootId);
+          Map<String, Object> strictBad = switchAuthorOp(kind, badAuthor, token, rootId);
+          List<Object> legacyBatch =
+              ops(op("op", "insert", "position", "end", "block", "前置正常段"), legacyBad);
+          List<Object> strictBatch =
+              ops(op("op", "insert", "position", "end", "block", "前置正常段"), strictBad);
+
+          assertThatThrownBy(() -> PatchEngine.apply(doc, legacyBatch, REPORT_CN, false))
+              .as("legacy kind=%s author=%s", kind, badAuthor)
+              .isInstanceOf(PatchException.class)
+              .hasMessageContaining("op[1]")
+              .hasMessageContaining("author");
+          assertThatThrownBy(
+                  () -> PatchEngine.applyFromRead(doc, strictBatch, REPORT_CN, false, rs, 1L))
+              .as("strict kind=%s author=%s", kind, badAuthor)
+              .isInstanceOf(PatchException.class)
+              .hasMessageContaining("op[1]")
+              .hasMessageContaining("author");
+
+          assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyBefore);
+          assertThat(doc.comments().list()).hasSize(commentsBefore);
+          assertThat(doc.trackedChanges().list()).hasSize(trackedBefore);
+        }
+      }
+    }
+  }
+
+  private static Map<String, Object> switchAuthorOp(
+      int kind, String author, String anchor, String rootId) {
+    switch (kind) {
+      case 0:
+        return op("op", "comment.add", "anchor", anchor, "text", "批注", "author", author);
+      case 1:
+        return op("op", "tracked.insert", "anchor", anchor, "text", "补充", "author", author);
+      case 2:
+        return op("op", "tracked.delete", "anchor", anchor, "find", "第一", "author", author);
+      case 3:
+        return op(
+            "op", "tracked.replace",
+            "anchor", anchor,
+            "find", "第一",
+            "text", "首要",
+            "author", author);
+      case 4:
+        return op(
+            "op",
+            "tracked.set_style",
+            "anchor",
+            anchor,
+            "find",
+            "第一",
+            "bold",
+            true,
+            "author",
+            author);
+      default:
+        return op("op", "comment.reply", "comment_id", rootId, "text", "回复", "author", author);
+    }
+  }
+
+  @Test
+  void beforeExecuteSkippedOnDryRun() {
+    try (Document doc = sample()) {
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      java.util.concurrent.atomic.AtomicInteger calls =
+          new java.util.concurrent.atomic.AtomicInteger();
+      String bodyBefore = doc.raw().getDocument().getBody().xmlText();
+
+      PatchResult result =
+          PatchEngine.applyFromRead(
+              doc,
+              ops(op("op", "insert", "position", "end", "block", "预演段")),
+              REPORT_CN,
+              true,
+              rs,
+              1L,
+              () -> calls.incrementAndGet());
+
+      assertThat(result.dryRun()).isTrue();
+      assertThat(calls.get()).isEqualTo(0);
+      assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyBefore);
+    }
+  }
+
+  @Test
+  void beforeExecuteSkippedOnPlanFailureAndReplyConflict() {
+    try (Document doc = sample()) {
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      java.util.concurrent.atomic.AtomicInteger calls =
+          new java.util.concurrent.atomic.AtomicInteger();
+      String bodyBefore = doc.raw().getDocument().getBody().xmlText();
+
+      // 普通 planOp 预检失败（坏 author 在 op[1]）不调用 beforeExecute。
+      assertThatThrownBy(
+              () ->
+                  PatchEngine.applyFromRead(
+                      doc,
+                      ops(
+                          op("op", "insert", "position", "end", "block", "前置正常"),
+                          op(
+                              "op", "comment.add",
+                              "anchor", "p0@" + rs.viewId(),
+                              "text", "批注",
+                              "author", "\u3000")),
+                      REPORT_CN,
+                      false,
+                      rs,
+                      1L,
+                      () -> calls.incrementAndGet()))
+          .isInstanceOf(PatchException.class);
+      assertThat(calls.get()).isEqualTo(0);
+
+      // checkReplyConflicts 冲突（comment.reply 与同段 delete 同批）同样不调用 beforeExecute。
+      String rootId = doc.paragraph(1).addComment("审", "根批注").id();
+      ReadSnapshot rsWithComment = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      String bodyWithComment = doc.raw().getDocument().getBody().xmlText();
+      assertThatThrownBy(
+              () ->
+                  PatchEngine.applyFromRead(
+                      doc,
+                      ops(
+                          op(
+                              "op", "comment.reply",
+                              "comment_id", rootId,
+                              "text", "回复",
+                              "author", "甲"),
+                          op("op", "delete", "anchor", "p1@" + rsWithComment.viewId())),
+                      REPORT_CN,
+                      false,
+                      rsWithComment,
+                      1L,
+                      () -> calls.incrementAndGet()))
+          .isInstanceOf(PatchException.class)
+          .hasMessageContaining("冲突");
+
+      assertThat(calls.get()).isEqualTo(0);
+      assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyWithComment);
+      assertThat(bodyWithComment).isNotEqualTo(bodyBefore);
+    }
+  }
+
+  @Test
+  void beforeExecuteCalledExactlyOnceBeforeFirstWriteOnSuccess() {
+    try (Document doc = sample()) {
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      java.util.concurrent.atomic.AtomicInteger calls =
+          new java.util.concurrent.atomic.AtomicInteger();
+      String bodyBefore = doc.raw().getDocument().getBody().xmlText();
+      int paragraphsBefore = doc.paragraphs().size();
+
+      PatchResult result =
+          PatchEngine.applyFromRead(
+              doc,
+              ops(
+                  op("op", "insert", "position", "end", "block", "追加一"),
+                  op("op", "insert", "position", "end", "block", "追加二")),
+              REPORT_CN,
+              false,
+              rs,
+              1L,
+              () -> {
+                calls.incrementAndGet();
+                // 回调发生在全部预检之后、第一条写入之前：此刻正文 XML 必须与批前完全一致。
+                assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyBefore);
+                assertThat(doc.paragraphs()).hasSize(paragraphsBefore);
+              });
+
+      assertThat(result.applied()).isEqualTo(2);
+      assertThat(calls.get()).isEqualTo(1);
+      assertThat(doc.paragraph(doc.paragraphs().size() - 2).text()).isEqualTo("追加一");
+      assertThat(doc.paragraph(doc.paragraphs().size() - 1).text()).isEqualTo("追加二");
+    }
+  }
+
+  @Test
+  void beforeExecuteCallbackExceptionPropagatesUnwrapped() {
+    try (Document doc = sample()) {
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      IllegalStateException boom = new IllegalStateException("备用文档准备失败（测试注入）");
+      java.util.concurrent.atomic.AtomicInteger calls =
+          new java.util.concurrent.atomic.AtomicInteger();
+      String bodyBefore = doc.raw().getDocument().getBody().xmlText();
+
+      assertThatThrownBy(
+              () ->
+                  PatchEngine.applyFromRead(
+                      doc,
+                      ops(op("op", "insert", "position", "end", "block", "不应写入")),
+                      REPORT_CN,
+                      false,
+                      rs,
+                      1L,
+                      () -> {
+                        calls.incrementAndGet();
+                        throw boom;
+                      }))
+          .isSameAs(boom);
+
+      assertThat(calls.get()).isEqualTo(1);
+      assertThat(doc.raw().getDocument().getBody().xmlText()).isEqualTo(bodyBefore);
+    }
+  }
+
+  @Test
+  void executionRuntimeExceptionWrappedWithZeroBasedOpIndexAndCause() {
+    FailingCreateDocument poi = new FailingCreateDocument();
+    Document doc = new Document(poi);
+    try {
+      doc.addParagraph("初始段");
+      IllegalStateException failure = new IllegalStateException("第二条执行中断根因");
+      poi.armFailure(2, failure);
+
+      assertPatchExecutionFailure(
+          () ->
+              PatchEngine.apply(
+                  doc,
+                  ops(
+                      op("op", "insert", "position", "end", "block", "第一条"),
+                      op("op", "insert", "position", "end", "block", "第二条"),
+                      op("op", "insert", "position", "end", "block", "第三条")),
+                  REPORT_CN,
+                  false),
+          1,
+          failure);
+    } finally {
+      doc.close();
+    }
+  }
+
+  @Test
+  void executionPatchExceptionAlsoWrappedNotTreatedAsPreflight() {
+    FailingCreateDocument poi = new FailingCreateDocument();
+    Document doc = new Document(poi);
+    try {
+      doc.addParagraph("初始段");
+      PatchException failure = new PatchException("执行期抛出的 PatchException");
+      poi.armFailure(2, failure);
+      ReadSnapshot rs = MarkdownView.renderForEdit(doc, 0, "doc-1", 1L).snapshot();
+      java.util.concurrent.atomic.AtomicInteger backupCalls =
+          new java.util.concurrent.atomic.AtomicInteger();
+
+      assertPatchExecutionFailure(
+          () ->
+              PatchEngine.applyFromRead(
+                  doc,
+                  ops(
+                      op("op", "insert", "position", "end", "block", "第一条"),
+                      op("op", "insert", "position", "end", "block", "第二条")),
+                  REPORT_CN,
+                  false,
+                  rs,
+                  1L,
+                  () -> backupCalls.incrementAndGet()),
+          1,
+          failure);
+      assertThat(backupCalls.get()).isEqualTo(1);
+    } finally {
+      doc.close();
+    }
+  }
+
+  private static void assertPatchExecutionFailure(
+      Runnable action, int expectedOpIndex, Throwable expectedCause) {
+    try {
+      action.run();
+    } catch (PatchEngine.PatchExecutionException e) {
+      assertThat(e).isNotInstanceOf(PatchException.class);
+      assertThat(e.opIndex()).isEqualTo(expectedOpIndex);
+      assertThat(e.getCause()).isSameAs(expectedCause);
+      return;
+    }
+    org.junit.jupiter.api.Assertions.fail(
+        "预期抛出 PatchExecutionException(opIndex=" + expectedOpIndex + ")，实际未抛出");
+  }
+
+  /** 测试专用 POI 子类：第 failOnCall 次 createParagraph 在 super 执行后抛指定 RuntimeException。 */
+  private static final class FailingCreateDocument
+      extends org.apache.poi.xwpf.usermodel.XWPFDocument {
+    private int failOnCall;
+    private RuntimeException failure;
+    private int calls;
+
+    void armFailure(int failOnCall, RuntimeException failure) {
+      this.calls = 0;
+      this.failOnCall = failOnCall;
+      this.failure = failure;
+    }
+
+    @Override
+    public org.apache.poi.xwpf.usermodel.XWPFParagraph createParagraph() {
+      org.apache.poi.xwpf.usermodel.XWPFParagraph created = super.createParagraph();
+      calls++;
+      if (calls == failOnCall) {
+        throw failure;
+      }
+      return created;
+    }
+  }
+
   // ==================== fixture ====================
 
   private static Document sample() {

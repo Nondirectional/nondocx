@@ -17,6 +17,7 @@ nondocx 的错误处理有两套规则，**分别对应两条调用路径**：
 RuntimeException                          ← Java 标准库
 └── DocxException                         ← nondocx 公开 API 的单一根类型（unchecked）
     ├── DocxIOException                   ← 文件/流读写失败
+    │     └── DocxSaveUncertainException   ← 原子保存进入移动阶段后结果无法确认（绝不能假定已回滚）
     ├── DocxFormatException               ← 内容不是有效 docx
     ├── DocxOperationException            ← 语义层错误（索引越界、前置条件不满足）
     └── UnsupportedFeatureException       ← 显式声明某特性未封装，指向 raw()
@@ -33,7 +34,7 @@ RuntimeException                          ← Java 标准库
 
 ---
 
-## 2. 四个子类详解
+## 2. 子类详解
 
 ### `DocxIOException` —— IO 失败
 
@@ -48,6 +49,28 @@ public DocxIOException(String message, Throwable cause)
 - `Docx.open(path)` 文件缺失/不可读
 - `doc.save(path)` 目标路径不可写
 - `doc.close()` 关闭底层资源失败
+
+### `DocxSaveUncertainException` —— 原子保存移动结果未知
+
+`Document.saveAtomically(Path)` 在同目录暂存、关闭与重开验证全部通过并进入 `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)` 阶段后，若移动调用抛出异常且无法确认目标文件最终是否已被替换，抛出本异常（构造器 `(String message, Throwable cause)` 与 `(String message)`）。
+
+它与普通 `DocxIOException` 的边界：
+
+- **普通 `DocxIOException`（或参数不合法的 `IllegalArgumentException`）**：失败发生在移动生效前（写包、关流、重开验证、权限复制、明确未替换、或原子移动不受支持），保证目标未替换。
+- **`DocxSaveUncertainException`**：移动结果可能已生效也可能未生效。调用方**不得**假定已回滚、**不得**用旧内存内容回写目标、**不得**直接删除目标；应先核对磁盘文件实际内容并重新加载后再决定下一步。
+
+```java
+// 正确：先 catch 子类 DocxSaveUncertainException，再 catch 父类 DocxIOException
+try {
+    doc.saveAtomically(target);
+} catch (DocxSaveUncertainException e) {
+    // 结果未知：核对 target 实际内容，不用旧内存覆盖、不盲目重试
+    handleUncertainSave(target, e);
+} catch (DocxIOException e) {
+    // 已知未替换：target 仍是旧内容（首次保存则不存在）
+    handleUnchangedSave(target, e);
+}
+```
 
 ### `DocxFormatException` —— 格式无效
 
@@ -138,7 +161,7 @@ try {
 }
 ```
 
-> 子类 catch 的顺序：**子类在前、父类在后**。`UnsupportedFeatureException`/`DocxFormatException` 等都是 `DocxException` 的子类，先 catch 父类会让子类 catch 块变成 unreachable（编译错误）。
+> 子类 catch 的顺序：**子类在前、父类在后**。`DocxSaveUncertainException` 是 `DocxIOException` 的子类，二者同现时必须把 `DocxSaveUncertainException` 放在前面；`UnsupportedFeatureException`/`DocxFormatException` 等都是 `DocxException` 的子类，先 catch 父类会让子类 catch 块变成 unreachable（编译错误）。
 
 ### 注意：不强制 catch
 
@@ -248,7 +271,8 @@ try {
 
 | 异常 | 典型触发点 | cause | 上下文字段 |
 |---|---|---|---|
-| `DocxIOException` | 文件读写失败 | ✅ 有（`IOException`） | — |
+| `DocxIOException` | 文件读写失败（含 `saveAtomically` 移动前失败、不支持原子移动） | ✅ 有 | — |
+| `DocxSaveUncertainException` | `saveAtomically` 移动后结果无法确认 | ✅ 有（原始移动异常） | 目标状态未知，需核对磁盘 |
 | `DocxFormatException` | 非 docx 内容 | 可选 | `getPath()` |
 | `DocxOperationException` | 索引越界、前置条件 | — | `getContext()` |
 | `UnsupportedFeatureException` | 主动声明不支持 | — | 消息本身指引 `raw()` |

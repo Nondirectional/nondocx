@@ -58,11 +58,20 @@ try (Document diff = Docx.compare(oldPath, newPath, "审阅者")) {
 | `toc()` 👁 | 首个目录，无则 null（详见 [09 FAQ](./09-faq-and-boundaries.md#toc)） |
 | `trackedChanges()` 👁 | 修订能力门面（详见 [05 教程](./05-tracked-changes/README.md)） |
 | `comments()` 👁 | 批注能力门面（详见 [06 教程](./06-comments/README.md)） |
-| `save(File/Path/OutputStream)` ✏️ | 保存。`OutputStream` 重载**不关流** |
+| `save(File/Path/OutputStream)` ✏️ | 直接覆盖保存（原行为不变）。`OutputStream` 重载**不关流** |
+| `saveAtomically(Path)` ✏️ | 同目录暂存 → 关闭 → 重开验证 → `ATOMIC_MOVE` 原子替换；失败不改旧文件，不支持原子移动明确报错 |
 | `close()` ✏️ | 释放 POI 资源（try-with-resources 推荐） |
 | `raw()` | 逃生舱 → `XWPFDocument` |
 
 > **`paragraphs()` vs `bodyElements()` 的索引**：`paragraph(i)` 跳过表格；`insertParagraph(i)` 按 body 顺序。混用时注意区分，详见各方法 Javadoc。
+
+**安全路径保存 `saveAtomically(Path target)`**（2026-12-29 第三期新增）：
+
+- 面向本地普通 `.docx` 文件：解析 `target.toAbsolutePath()`，要求父目录已存在且可写（**本方法不创建父目录**），拒绝目录、符号链接、非普通文件和只读目标（POSIX 上检查写权限位）。
+- 在目标同目录用 `Files.createTempFile` 创建唯一暂存文件，完整写出并关闭本方法打开的流后用 `Docx.open(temp)` 重开验证，再执行 `Files.move(temp, abs, ATOMIC_MOVE, REPLACE_EXISTING)`。覆盖已有文件时若文件系统支持 POSIX，会把原目标权限位复制到暂存文件（复制失败即停止）。
+- 异常契约（全部非受检）：写包/关闭/验证/权限复制失败、原子移动不支持（`AtomicMoveNotSupportedException`）或明确未替换的移动失败抛 `DocxIOException`（含普通 `IllegalArgumentException` 参数异常，均发生在替换前，**原目标字节不变**、新建目标不出现、尽力清理暂存）；移动调用抛异常且无法确认目标状态时抛 `DocxSaveUncertainException`（继承 `DocxIOException`，必须单独先 catch），**绝不回写旧内容、绝不删目标、绝不声称已回滚**。未替换失败若清理暂存也失败，清理异常通过 `mainException.addSuppressed(...)` 附上，主异常类型不变。
+- 明确限制：不支持原子移动的文件系统直接失败，**不退回截断原件或非原子复制**；原子替换改变文件身份（inode），其他硬链接仍指向旧文件；不通用保证所有者/ACL/扩展属性保留（POSIX 权限位保留）；不承诺断电刷盘持久性、多进程并发争用安全或磁盘替换与外部通知同时完成。
+- 原 `save(File)`、`save(Path)`、`save(OutputStream)` 保持直接写目标与流所有权契约，未改为原子替换；需要防半截覆盖时请显式调用 `saveAtomically`（toolkit `SessionTools.saveAtomically` / `save_docx` 与 demo 默认保存已切换为它）。
 
 ---
 

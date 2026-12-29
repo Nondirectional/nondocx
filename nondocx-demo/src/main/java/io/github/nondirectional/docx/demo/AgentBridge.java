@@ -25,7 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,9 +48,9 @@ import org.slf4j.LoggerFactory;
  * <p><b>软警告门控</b>：复审判「未达成」<b>不拦截保存</b>——dirty 即落盘，复审结论随 {@code edit_outcome.qualityReport}
  * 回传供用户/前端判断。 故 {@link DocumentTools#saveCurrentDocument} 不再做任何质检门控。
  *
- * <p><b>dirty 检测</b>：写工具的 {@code AfterToolCall} 把 {@code dirty} 置 true，标记本轮发生过文档写入。只读工具
- * （view/read/get/list/search/check/validate 及复审 SubAgent 调用）不置 dirty。{@code Complete} 时仅在 dirty 时
- * flush。
+ * <p><b>保存判定</b>：只读工具不置写标记；三个 compiler 写工具（{@code edit_document}/{@code create_document}/{@code
+ * fill_template}）不无条件置 dirty，由轮首/轮末会话 {@code compilerWriteCount} 增量决定是否有成功写入；full 面与未知写工具 维持保守写标记。
+ * 轮末状态机集中在 {@link TurnState}，确保预演、拒绝与已撤销批次不误保存。
  *
  * <p><b>记忆污染治理</b>：写工具结果在 {@code AfterToolCall} 瘦身为一行确认；{@code review_intent} 原文挂 {@link
  * Message#note}（{@code llmVisible=false}，不占窗口、不喂 LLM），紧凑摘要作真工具结果喂 LLM。
@@ -108,6 +108,9 @@ final class AgentBridge {
   private static final Set<String> READONLY_TOOL_EXACT =
       Set.of("current_document", "describe_capabilities", "get_subagent_result", "steer_subagent");
 
+  /** 不置 {@code otherWriteDirty}、改由会话 {@code compilerWriteCount} 判定写入的三个 compiler 写工具。 */
+  static final Set<String> COMPILER_WRITE_TOOLS = TurnState.COMPILER_WRITE_TOOLS;
+
   private final boolean enabled;
 
   /** 当前工具面名：{@link #SURFACE_COMPILER} 或 {@link #SURFACE_FULL}。 */
@@ -129,6 +132,10 @@ final class AgentBridge {
   private final SkillRegistry skillRegistry;
   private final DocumentTools documentTools;
   private final AtomicBoolean cancelRequested = new AtomicBoolean();
+
+  /** 包内测试接缝：在 {@link #runStream} 轮首首次清零后、准备文档句柄前调用，用于门闩复现重开窗口时序。默认 {@code null}。 */
+  Runnable beforeEnsureOpenHook;
+
   private final AtomicLong turnSeq = new AtomicLong();
   private final TraceJournal journal = new TraceJournal(Path.of("target", "demo-work"));
 
@@ -140,11 +147,8 @@ final class AgentBridge {
 
   private String docId;
 
-  /** 本轮状态，{@code runStream} 开头重置。 */
-  private final AtomicBoolean dirty = new AtomicBoolean();
-
-  private final AtomicBoolean reviewed = new AtomicBoolean();
-  private final AtomicReference<String> lastReviewReport = new AtomicReference<>("");
+  /** 本轮状态，{@code runStream} 开头重置；记录与轮末处理收敛到 {@link TurnState} 供测试共用。 */
+  private final TurnState turnState = new TurnState();
 
   /** 本轮用户请求文本，{@code runStream} 开头置位，供复审 SubAgent 的 contextSelector 注入。 */
   private volatile String currentTurnRequest = "";
@@ -208,6 +212,31 @@ final class AgentBridge {
             .addAfterToolCall(this::afterToolCall)
             .systemPrompt(systemPromptFor(surface))
             .build();
+  }
+
+  /**
+   * 测试专用构造：接入真实 {@link DocxToolkit} 与磁盘文件并打开当前句柄，不构造 LLM/Agent、不访问网络。
+   *
+   * <p>使 {@code afterToolCall} 记录路径、轮末处理与 {@link #clearMemory()} 可在无 API key 条件下用真实 toolkit 驱动。
+   */
+  AgentBridge(DocxToolkit toolkit, Path currentDocPath) {
+    this.currentDocPath = currentDocPath;
+    this.surface = SURFACE_COMPILER;
+    this.enabled = toolkit != null;
+    this.disabledReason = toolkit != null ? null : "测试未提供 toolkit";
+    this.toolkit = toolkit;
+    this.llm = null;
+    this.agent = null;
+    this.skillRegistry = null;
+    this.memory =
+        toolkit == null
+            ? null
+            : MessageWindowChatMemory.builder().conversationId("demo-test").maxMessages(24).build();
+    this.documentTools =
+        toolkit == null ? null : new DocumentTools(toolkit, () -> docId, () -> this.currentDocPath);
+    if (toolkit != null) {
+      openCurrentDocument();
+    }
   }
 
   /**
@@ -323,6 +352,9 @@ final class AgentBridge {
         + "除非用户明确要求排版规范，无需为它追加修改，也不必再单独调用 validate_document。"
         + "不得调用或寻找 open_docx、close_docx、save_docx 或任何保存工具——保存由系统在结束后自动完成。"
         + "完成修改后调用 review_intent 复审用户期望的修改是否已经达成。若任一工具失败，停止并说明失败。"
+        + "若 edit_document 返回 batch_rolled_back，表示本批已自动撤销、之前成功的修改仍在会话中、代次加 1、旧位置锚点失效，"
+        + "必须停止继续编辑并重新 read_document 获取新锚点后再决定是否开新批次；禁止自动重放已撤销批次或自行调用保存工具。"
+        + "若工具返回 session_invalidated（会话失效提示），立即停止一切读写与保存，向用户说明此前未保存内容可能丢失、需重新打开文件。"
         + "不要使用对话记忆或推断得来的旧 doc_id。";
   }
 
@@ -391,41 +423,103 @@ final class AgentBridge {
     return surface;
   }
 
+  /**
+   * 文档切换（重置/上传）时清空旧轮次状态并换用全新会话句柄。
+   *
+   * <p>调用方必须持有 {@link DemoServer#documentMutex()}。旧句柄先经 {@code closeDocx} 从会话移除并关闭 POI 文档， 再将
+   * {@code docId} 置空后从当前磁盘文件打开新句柄；打开失败时保持 {@code docId == null}，绝不残留已删除的旧 ID。
+   */
   void clearMemory() {
-    if (!enabled) return;
-    memory.clear();
-    cancelRequested.set(true);
-    reopenCurrentDocument();
-  }
-
-  void runStream(String message, Context ctx, DocSession session) {
-    if (!enabled) {
-      emit(ctx, frame("error", "message", "Agent 不可用：" + disabledReason + "。"));
-      emit(ctx, frame("done"));
+    cancelRequested.set(false);
+    if (memory != null) {
+      memory.clear();
+    }
+    String oldDocId = docId;
+    docId = null;
+    if (toolkit == null) {
       return;
     }
-    String turnId = "turn-" + turnSeq.incrementAndGet();
-    cancelRequested.set(false);
-    dirty.set(false);
-    reviewed.set(false);
-    lastReviewReport.set("");
-    currentTurnRequest = message;
-    activeCtx = ctx;
-    activeTurnId = turnId;
-    activeSession = session;
+    if (oldDocId != null) {
+      toolkit.session.closeDocx(oldDocId);
+    }
     try {
-      emitTrace(ctx, turnId, "prompt", "DocumentAgent", message);
-      ChatResult result = agent.run(message, event -> traceEvent(ctx, turnId, event));
-      emit(ctx, frame("assistant", "turnId", turnId, "message", result.content()));
+      openCurrentDocument();
     } catch (RuntimeException e) {
-      reopenCurrentDocument();
-      log.warn("Agent 执行失败: {}", rootMessage(e));
-      emit(ctx, frame("error", "turnId", turnId, "message", rootMessage(e)));
-    } finally {
-      activeCtx = null;
-      activeTurnId = null;
-      activeSession = null;
-      emit(ctx, frame("done"));
+      docId = null;
+      throw e;
+    }
+  }
+
+  /** 测试与观测用：当前会话句柄（未打开或已清理时为 {@code null}）。 */
+  String currentDocId() {
+    return docId;
+  }
+
+  /** 测试与轮末装配用：当前文档工具入口。 */
+  DocumentTools documentTools() {
+    return documentTools;
+  }
+
+  /**
+   * 在文档互斥锁内执行动作（与 {@code DemoServer} 的对话、上传、重置临界区共用同一把锁）。
+   *
+   * <p>{@link #cancel()} 刻意不进入本锁，保证长任务持锁期间取消请求仍可立即到达。
+   */
+  void runWithDocumentMutex(Runnable action) {
+    synchronized (DemoServer.documentMutex()) {
+      action.run();
+    }
+  }
+
+  /**
+   * 运行一轮流式对话：整体在 {@link DemoServer#documentMutex()} 内执行（与上传/重置互斥，Java synchronized 可重入）。
+   *
+   * <p>开始前确保句柄有效，否则报错并由 finally 发 {@code done}，绝不带失效 ID 跑 Agent；轮末统一交给 {@link TurnState}， finally
+   * 只清理上下文并尽力发 {@code done}，绝不在 finally 保存。
+   */
+  void runStream(String message, Context ctx, DocSession session) {
+    synchronized (DemoServer.documentMutex()) {
+      if (!enabled) {
+        safeEmitContext(ctx, frame("error", "message", "Agent 不可用：" + disabledReason + "。"));
+        safeEmitContext(ctx, frame("done"));
+        return;
+      }
+      String turnId = "turn-" + turnSeq.incrementAndGet();
+      currentTurnRequest = message;
+      activeCtx = ctx;
+      activeTurnId = turnId;
+      activeSession = session;
+      try {
+        cancelRequested.set(false);
+        if (beforeEnsureOpenHook != null) {
+          beforeEnsureOpenHook.run();
+        }
+        if (!ensureCurrentDocumentOpen()) {
+          log.warn("本轮开始前无法取得有效文档句柄，拒绝运行 Agent: {}", currentDocPath);
+          safeEmitContext(
+              ctx,
+              frame(
+                  "error",
+                  "turnId",
+                  turnId,
+                  "message",
+                  "当前文档句柄不可用且从磁盘重新打开失败，本轮未运行 Agent，请核对文档文件后重试。"));
+          return;
+        }
+        beginTurn(turnId, false);
+        emitTrace(ctx, turnId, "prompt", "DocumentAgent", message);
+        ChatResult result = agent.run(message, event -> traceEvent(ctx, turnId, event));
+        emit(ctx, frame("assistant", "turnId", turnId, "message", result.content()));
+      } catch (RuntimeException e) {
+        log.warn("Agent 执行或后续通知出现异常: {}", rootMessage(e));
+        turnState.handleIncompleteTurnFailure(
+            turnId, e, buildTurnCallbacks(session, frame -> safeEmitContext(ctx, frame)));
+      } finally {
+        activeCtx = null;
+        activeTurnId = null;
+        activeSession = null;
+        safeEmitContext(ctx, frame("done"));
+      }
     }
   }
 
@@ -443,7 +537,7 @@ final class AgentBridge {
    * 取消协作式拦截：{@code cancelRequested} 时 block 后续写工具。block 消息含强指令，降低 agent 谎称"已完成"的概率。 实际成败口径以 {@code
    * edit_outcome} 系统帧为准（服务端状态钉死）。
    */
-  private BeforeResult beforeToolCall(ToolCallContext context) {
+  BeforeResult beforeToolCall(ToolCallContext context) {
     if (!cancelRequested.get()) return BeforeResult.pass();
     if (!isReadonly(context.toolName())) {
       return BeforeResult.block("用户已取消，禁止继续调用文档写工具；不要声称已完成或已保存。");
@@ -461,24 +555,35 @@ final class AgentBridge {
    *   <li>其它只读工具：原样保留。
    * </ul>
    */
-  private AfterResult afterToolCall(ToolCallContext context) {
-    String tool = context.toolName();
+  AfterResult afterToolCall(ToolCallContext context) {
+    return recordToolResult(context.toolName(), context.result());
+  }
+
+  /**
+   * {@link #afterToolCall} 的核心记录逻辑（package-private，供测试直接驱动生产记录路径）。
+   *
+   * <p>三个 compiler 写工具剥离无条件 dirty，改从精简前的原始回执记录 {@code writeIssue}/内存改动风险，落盘与否由会话 {@code
+   * compilerWriteCount} 增量与 {@code otherWriteDirty} 决定；其余非只读工具（含未知工具）维持保守写标记。
+   */
+  AfterResult recordToolResult(String tool, String rawResult) {
     if (isReadonly(tool)) {
       if (REVIEW_TOOL.equals(tool)) {
-        reviewed.set(true);
-        String full = context.result();
-        lastReviewReport.set(full);
+        turnState.markReviewed(rawResult);
         // β：复审原文挂 note 供 UI 回放/ edit_outcome 引用；摘要作真工具结果喂 LLM。
-        if (memory != null && full != null && !full.isBlank()) {
-          memory.add(Message.note("review_report", full));
+        if (memory != null && rawResult != null && !rawResult.isBlank()) {
+          memory.add(Message.note("review_report", rawResult));
         }
-        return AfterResult.content(summarizeReview(full));
+        return AfterResult.content(summarizeReview(rawResult));
       }
       return AfterResult.keep();
     }
-    // 写工具：置 dirty + 瘦身
-    dirty.set(true);
-    return AfterResult.content(slimWriteResult(tool, context.result()));
+    if (COMPILER_WRITE_TOOLS.contains(tool)) {
+      turnState.recordCompilerWriteResult(tool, rawResult);
+      return AfterResult.content(slimWriteResult(tool, rawResult));
+    }
+    // full 面与未知写工具：保守 otherWriteDirty + 瘦身
+    turnState.markOtherWriteResult(tool, rawResult);
+    return AfterResult.content(slimWriteResult(tool, rawResult));
   }
 
   /** 工具名是否只读（不改文档）。匹配前缀或精确集合；未知工具视为写（安全默认）。 */
@@ -558,66 +663,65 @@ final class AgentBridge {
   // ============ 循环结束 flush（代码强制保存） ============
 
   /**
-   * {@link AgentEvent.Complete} 时强制 flush：若本轮 dirty，直接落盘（无质检门控），发 {@code edit_outcome} 系统帧。
-   *
-   * <p>这是回归的核心——保存不再由 LLM 触发，消除"漏调 save / 谎报成功"。流程：
-   *
-   * <ol>
-   *   <li>非 dirty：纯咨询，发 noop 帧，零落盘。
-   *   <li>cancelled：reopen 回滚，发 cancelled 帧。
-   *   <li>dirty：直接落盘（复审为软警告，不拦截保存）。复审结论随 {@code qualityReport} 回传供前端展示。
-   *   <li>保存失败：reopen 回滚，发 rolled_back 帧。
-   *   <li>成功：发 doc_changed。
-   * </ol>
-   *
-   * <p><b>2026-07-17 重构</b>：删除原"质检 error 拒绝落盘"门控与"漏调 check_quality 兜底"。复审 SubAgent（{@code
-   * review_intent}） 改为软警告——复审判「未达成」仍落盘，结论仅作诊断信号回传。{@code qualityReport} 字段语义从「规则质检报告」改为「复审结论」。
+   * {@link AgentEvent.Complete} 时进入轮末：保存决策、取消分界、幂等与状态码全部由 {@link TurnState} 统一判定， 复审结论作为软警告随 {@code
+   * edit_outcome.qualityReport} 回传，不拦截保存。
    */
   private void onAgentComplete(Context ctx, String turnId, DocSession session) {
-    if (!dirty.get()) {
-      emit(
-          ctx,
-          frame(
-              "edit_outcome",
-              "turnId",
-              turnId,
-              "status",
-              "noop",
-              "changed",
-              false,
-              "qualityReport",
-              "",
-              "error",
-              ""));
-      return;
+    turnState.complete(turnId, buildTurnCallbacks(session, frame -> emit(ctx, frame)));
+  }
+
+  /** 测试读取本轮 {@link TurnState}（与生产 {@code afterToolCall}/轮末共用同一实例）。 */
+  TurnState turnState() {
+    return turnState;
+  }
+
+  /**
+   * 开始一轮：重置轮次状态、清除取消标记，并绑定当前 docId 与起始 {@code compilerWriteCount}（测试直调入口）。
+   *
+   * <p>取消矩阵测试应在 {@code beginTurn} 之后调 {@link #cancel()} 模拟对话中收到的取消。生产 {@link #runStream}
+   * 在准备文档句柄前已完成单次取消清零，调用 {@link #beginTurn(String, boolean)} 传 {@code false} 以免二次清零吞掉句柄重开窗口内收到的取消。
+   */
+  void beginTurn(String turnId) {
+    beginTurn(turnId, true);
+  }
+
+  /**
+   * 开始一轮并按需决定是否清零取消标记。
+   *
+   * @param turnId 轮次 ID
+   * @param resetCancel 是否在此清零取消标记；生产 {@code runStream} 传 {@code false}（已在本轮入口、句柄重开前单次清零），测试直调
+   *     {@link #beginTurn(String)} 默认传 {@code true} 保持原重置语义
+   */
+  void beginTurn(String turnId, boolean resetCancel) {
+    turnState.reset();
+    if (resetCancel) {
+      cancelRequested.set(false);
     }
-    boolean cancelled = cancelRequested.get();
-    DocumentTools.SaveOutcome outcome = documentTools.saveCurrentDocument(cancelled);
-    if (!outcome.saved
-        && (cancelled
-            || outcome.error.contains("错误")
-            || outcome.error.contains("失败")
-            || outcome.error.contains("取消"))) {
-      reopenCurrentDocument();
-    }
-    String status = deriveStatus(cancelled, outcome);
-    emit(
-        ctx,
-        frame(
-            "edit_outcome",
-            "turnId",
-            turnId,
-            "status",
-            status,
-            "changed",
-            outcome.changed,
-            "qualityReport",
-            lastReviewReport.get(),
-            "error",
-            outcome.error));
-    if (outcome.saved) {
-      emit(ctx, frame("doc_changed", "key", session.bumpKey()));
-    }
+    turnState.begin(turnId, docId, safeCompilerWriteCount(docId));
+  }
+
+  /** 构造生产轮末/异常放弃共用的 {@link TurnState.Callbacks}（测试可在此基础上覆盖单个回调）。 */
+  TurnState.Callbacks buildTurnCallbacks(
+      DocSession session, Consumer<Map<String, Object>> emitter) {
+    final String startDocId = turnState.turnStartDocId();
+    TurnState.Callbacks cb = new TurnState.Callbacks();
+    cb.cancelSampler = cancelRequested::get;
+    cb.currentDocIdSupplier = () -> docId;
+    cb.handlePresent = () -> startDocId != null && toolkit.session.getDocument(startDocId) != null;
+    cb.currentCompilerWriteCount =
+        () -> {
+          if (startDocId == null) {
+            throw new IllegalArgumentException("轮首文档句柄为空");
+          }
+          return toolkit.session.compilerWriteCount(startDocId);
+        };
+    cb.saver = documentTools::saveCurrentDocument;
+    cb.reloader = this::reloadCurrentDocumentFromDisk;
+    cb.invalidateHandle = () -> invalidateHandleForTurn(startDocId);
+    cb.keyBumper = session == null ? null : session::bumpKeySafely;
+    cb.fallbackKeyBumper = session == null ? null : session::bumpKeySafely;
+    cb.emitter = emitter;
+    return cb;
   }
 
   static String deriveStatus(boolean cancelled, DocumentTools.SaveOutcome outcome) {
@@ -634,23 +738,99 @@ final class AgentBridge {
     if (parsed == null || !parsed.success() || parsed.dataText() == null) {
       throw new IllegalStateException("无法打开当前文档: " + raw);
     }
-    docId = parsed.dataText();
+    String openedId = parsed.dataText();
+    docId = openedId;
   }
 
-  private void reopenCurrentDocument() {
-    if (docId == null) {
-      openCurrentDocument();
-      return;
+  /**
+   * 确保当前 {@code docId} 非空且在会话中有活文档；否则置空旧 ID 并从 {@link #currentDocPath} 打开全新句柄。
+   *
+   * @return 句柄有效可用返回 true；打开失败记录告警、保持 {@code docId=null} 并返回 false
+   */
+  boolean ensureCurrentDocumentOpen() {
+    if (toolkit == null) {
+      docId = null;
+      return false;
     }
-    // 复用同一 docId：避免 agent 记忆里的 docId 因 seq 递增而漂移失效
-    toolkit.session.reopen(docId, currentDocPath.toString());
+    if (docId != null && toolkit.session.getDocument(docId) != null) {
+      return true;
+    }
+    String stale = docId;
+    docId = null;
+    if (stale != null) {
+      closeHandleQuietly(stale);
+    }
+    try {
+      openCurrentDocument();
+      return docId != null && toolkit.session.getDocument(docId) != null;
+    } catch (RuntimeException e) {
+      log.warn("从磁盘打开当前文档失败: {}，原因: {}", currentDocPath, rootMessage(e));
+      docId = null;
+      return false;
+    }
+  }
+
+  /**
+   * 放弃整轮时从轮首磁盘文件恢复会话（{@code SessionTools.reopen} 先加载成功才替换）。
+   *
+   * <p>若重开抛异常，额外清理旧句柄并把 {@code docId} 置空（绝不在已删除代次/损坏 ID 上直接重建，下轮经 {@link
+   * #ensureCurrentDocumentOpen()} 打开全新句柄）；若进入前句柄已失效，也清理旧 ID 后尝试直接打开全新句柄。
+   */
+  boolean reloadCurrentDocumentFromDisk() {
+    if (toolkit == null) {
+      docId = null;
+      return false;
+    }
+    if (docId == null || toolkit.session.getDocument(docId) == null) {
+      String stale = docId;
+      docId = null;
+      if (stale != null) closeHandleQuietly(stale);
+      return ensureCurrentDocumentOpen();
+    }
+    try {
+      toolkit.session.reopen(docId, currentDocPath.toString());
+      return true;
+    } catch (RuntimeException e) {
+      log.warn("从磁盘原件重开文档失败，清理当前句柄: {}", rootMessage(e));
+      String old = docId;
+      docId = null;
+      if (old != null) closeHandleQuietly(old);
+      return false;
+    }
+  }
+
+  private long safeCompilerWriteCount(String id) {
+    if (id == null || toolkit == null || toolkit.session.getDocument(id) == null) {
+      return 0L;
+    }
+    try {
+      return toolkit.session.compilerWriteCount(id);
+    } catch (IllegalArgumentException e) {
+      log.warn("读取句柄起始 compilerWriteCount 失败: {}", e.toString());
+      return 0L;
+    }
+  }
+
+  private void invalidateHandleForTurn(String turnStartDocId) {
+    if (toolkit != null && turnStartDocId != null) {
+      closeHandleQuietly(turnStartDocId);
+    }
+    docId = null;
+  }
+
+  private void closeHandleQuietly(String id) {
+    try {
+      toolkit.session.closeDocx(id);
+    } catch (RuntimeException e) {
+      log.warn("关闭句柄 {} 时异常: {}", id, e.toString());
+    }
   }
 
   // ============ SSE trace ============
 
   private void traceEvent(Context ctx, String turnId, AgentEvent event) {
     if (event instanceof AgentEvent.Complete) {
-      // 循环结束：强制 flush 保存，发 edit_outcome
+      // 循环结束：进入轮末状态机（内部已幂等且吞掉单帧发送异常），再尽力发 trace complete 帧
       onAgentComplete(ctx, turnId, activeSession);
       Map<String, Object> trace = new LinkedHashMap<>();
       trace.put("type", "trace");
@@ -658,7 +838,7 @@ final class AgentBridge {
       trace.put("agent", "DocumentAgent");
       trace.put("event", "complete");
       trace.put("success", true);
-      emit(ctx, trace);
+      safeEmitContext(ctx, trace);
       return;
     }
     Map<String, Object> trace = new LinkedHashMap<>();
@@ -705,6 +885,14 @@ final class AgentBridge {
       ctx.res().flushBuffer();
     } catch (java.io.IOException e) {
       throw new RuntimeException("写 SSE 帧失败", e);
+    }
+  }
+
+  private void safeEmitContext(Context ctx, Map<String, Object> data) {
+    try {
+      emit(ctx, data);
+    } catch (RuntimeException e) {
+      log.warn("发送 SSE 帧 {} 失败（不推翻已确认结果）: {}", data.get("type"), e.toString());
     }
   }
 

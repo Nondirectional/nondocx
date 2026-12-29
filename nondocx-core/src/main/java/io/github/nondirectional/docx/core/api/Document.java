@@ -1,6 +1,7 @@
 package io.github.nondirectional.docx.core.api;
 
 import io.github.nondirectional.docx.core.api.exception.DocxIOException;
+import io.github.nondirectional.docx.core.api.exception.DocxSaveUncertainException;
 import io.github.nondirectional.docx.core.api.section.Section;
 import io.github.nondirectional.docx.core.api.table.Table;
 import io.github.nondirectional.docx.core.api.text.Paragraph;
@@ -551,6 +552,30 @@ public final class Document implements AutoCloseable {
   public void save(OutputStream out) {
     Objects.requireNonNull(out, "out");
     writeTo(out, null);
+  }
+
+  /**
+   * 以同目录暂存、重开验证与原子移动方式安全保存到目标路径。
+   *
+   * <p>不改变原 {@link #save(Path)} / {@link #save(java.io.File)} / {@link #save(OutputStream)}
+   * 的行为与流所有权。 本方法不会关闭文档本身，也不会改动传入的调用方流。
+   *
+   * <p>执行步骤：校验目标与权限意图（不创建父目录）→ 在目标同目录创建唯一暂存文件 → 写出完整 DOCX 并关闭本方法打开的流 → 重开暂存包确认可读并关闭 → 覆盖已有文件时在支持
+   * POSIX 的文件系统上复制原权限位 → 以 {@code ATOMIC_MOVE + REPLACE_EXISTING}
+   * 执行唯一一次替换。替换前任何失败原目标字节不变（首次保存失败则目标不存在）并尽力清理暂存文件（清理失败作为 suppressed
+   * 异常附加到主异常，不覆盖主异常类型）。移动一旦成功，后续不再执行任何可能改报失败的校验或清理。
+   *
+   * <p>文件系统限制：仅承诺本地支持原子替换目录的单次替换完整性；不支持原子移动时明确失败，绝不退回非原子复制或先删后写。原子替换会改变文件身份（inode），其他硬链接仍指向旧内容；
+   * 不承诺跨平台所有者、ACL、扩展属性保留，不承诺断电刷盘持久性或多进程并发争用安全。POSIX 覆盖保留原权限位，首次新建文件沿用暂存文件默认权限。
+   *
+   * @param target 目标路径（不能为 {@code null}；相对路径按当前工作目录解析为绝对路径）
+   * @throws IllegalArgumentException 如果 {@code target} 为 {@code
+   *     null}，父目录不存在/非目录/不可写，或目标为符号链接、目录、非常规文件、只读文件
+   * @throws DocxIOException 如果写入/关闭、重开验证、权限读取/复制失败，或文件系统不支持原子移动（均保证原目标未替换）
+   * @throws DocxSaveUncertainException 如果移动调用抛出异常且无法确认目标最终状态（调用方须核对磁盘实际内容，不得假定已回滚或用旧内存回写）
+   */
+  public void saveAtomically(Path target) {
+    AtomicPathSave.save(this, target);
   }
 
   private void writeTo(OutputStream out, String context) {

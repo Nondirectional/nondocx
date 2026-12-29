@@ -222,6 +222,8 @@ function runFor(data, replay) {
       replay,
       status: 'consulting',
       outcome: null,
+      writeIssue: 'none',
+      changed: false,
       prompt: '',
       reply: '',
       result: '',
@@ -285,32 +287,46 @@ function reduceTimelineEvent(data, replay) {
       if (data.message) run.reply = data.message;
       updateAssistantBubble(run);
       break;
-    case 'edit_outcome':
-      // edit_outcome.status: noop(纯咨询) | saved | rolled_back | cancelled
-      // 服务端权威帧：成败口径以此为准，agent 的 assistant 文本仅作辅助。
+    case 'edit_outcome': {
+      // edit_outcome.status 与 writeIssue 是服务端权威口径；不再用 hasWrite 推断保存成败。
+      // run.hasWrite 仅用于 tool_start 过程步骤展示。实时与回放共用 outcomePresentation 纯函数。
       run.outcome = data.status || 'noop';
-      run.status = ({ saved: 'completed', rolled_back: 'rolled_back', cancelled: 'cancelled', noop: 'completed' })[run.outcome] || 'blocked';
-      run.result = data.error || outcomeLabel(run.outcome);
+      run.writeIssue = ['none', 'failed', 'unknown'].includes(data.writeIssue) ? data.writeIssue : 'none';
+      const presentation = outcomePresentation(run.outcome, run.writeIssue);
+      run.status = presentation.runStatus;
+      run.changed = presentation.changed;
+      run.result = presentation.result;
       run.quality = data.qualityReport || '';
       run.qualityData = parseReviewReport(run.quality);
       setStep(run, 'read', 'done', run.hasWrite ? '已读取当前文档' : '已完成文档理解');
       if (run.hasWrite) {
-        setStep(run, 'edit', 'done', '修改已执行');
-        setStep(run, 'quality', 'done', run.quality ? '意图复审已完成' : '已完成保存');
-        setStep(run, 'save', run.outcome === 'saved' ? 'done' : 'failed', run.result);
-      } else if (run.qualityStarted) {
-        setStep(run, 'quality', 'done', '意图复审已完成');
+        setStep(run, 'edit', presentation.editStatus, presentation.editDetail);
       }
+      setStep(run, 'quality', 'done', run.quality ? '意图复审已完成' : '未执行意图复审');
+      setStep(run, 'save', presentation.saveStatus, presentation.saveDetail);
+      run.shouldCollapse = true;
+      break;
+    }
+    case 'notice':
+      // 保存已确认后的非致命通知：只展示提示，不推翻 saved/completed。
+      run.result = data.message || run.result;
       run.shouldCollapse = true;
       break;
     case 'error':
-      run.status = 'blocked';
       run.result = data.message || '执行失败';
-      if (run.hasWrite) {
-        setStep(run, 'edit', 'failed', '修改未完成');
-        setStep(run, 'save', 'failed', '未保存任何修改');
+      if (run.outcome === 'saved') {
+        // 文件已落盘后出现的 error/通知异常帧不得把已保存结果刷成失败，也不改步骤成败。
+        run.status = 'completed';
+        run.outcome = 'saved';
       } else {
-        setStep(run, 'read', 'failed', run.result);
+        run.status = 'blocked';
+        if (run.hasWrite) {
+          setStep(run, 'edit', 'failed', '请查看错误说明');
+          setStep(run, 'save', 'failed', '未确认落盘');
+        } else {
+          setStep(run, 'read', 'failed', '请查看错误说明');
+          setStep(run, 'save', 'failed', '未确认落盘');
+        }
       }
       run.shouldCollapse = true;
       break;
@@ -353,11 +369,11 @@ function reduceTimelineEvent(data, replay) {
   renderTimelineRun(run);
 }
 
-/** 与后端 AgentBridge.isReadonly 同源的只读判定。未知工具视为写（与后端安全默认一致）。 */
+/** 与后端 AgentBridge.isReadonly 同源的只读判定（前缀与精确集合完全一致）。未知工具视为写。 */
 function isReadonlyTool(name) {
   if (!name) return false;
-  if (['current_document', 'describe_capabilities'].includes(name)) return true;
-  return ['view_', 'read_', 'get_', 'list_', 'search_', 'check_'].some(p => name.startsWith(p));
+  if (['current_document', 'describe_capabilities', 'get_subagent_result', 'steer_subagent'].includes(name)) return true;
+  return ['view_', 'read_', 'get_', 'list_', 'search_', 'check_', 'validate_', 'review_', 'render_'].some(p => name.startsWith(p));
 }
 
 function renderTimelineRun(run) {
@@ -393,11 +409,85 @@ function statusLabel(status) {
 }
 
 function outcomeLabel(outcome) {
-  return ({ saved: '文档已保存', noop: '无需修改，已完成回复', cancelled: '已取消，未保存修改', rolled_back: '保存失败，已回滚修改' })[outcome] || '未完成';
+  return outcomePresentation(outcome, 'none').result;
+}
+
+/**
+ * 服务端 edit_outcome → 界面文案与步骤状态的纯函数（实时与历史回放唯一共用入口）。
+ * 只依据 status 与 writeIssue（缺失时按 'none' 兼容老回放），不依赖 data.error 关键词或 run.hasWrite。
+ */
+function outcomePresentation(outcome, writeIssue) {
+  const issue = ['none', 'failed', 'unknown'].includes(writeIssue) ? writeIssue : 'none';
+  if (outcome === 'saved') {
+    const text = issue === 'failed'
+      ? '已保存成功的修改，另有操作失败'
+      : issue === 'unknown'
+        ? '已保存成功的修改，有工具结果待核对'
+        : '文档已保存';
+    return {
+      runStatus: 'completed',
+      changed: true,
+      result: text,
+      editStatus: 'done',
+      editDetail: issue === 'failed' ? '部分操作未生效' : '修改已执行',
+      saveStatus: 'done',
+      saveDetail: text,
+    };
+  }
+  if (outcome === 'noop') {
+    const text = issue === 'failed'
+      ? '本轮未写入文档，编辑未生效'
+      : issue === 'unknown'
+        ? '本轮未写入文档（有工具结果待核对）'
+        : '本轮未写入文档';
+    return {
+      runStatus: 'completed',
+      changed: false,
+      result: text,
+      editStatus: 'done',
+      editDetail: issue === 'none' ? '未写入文档' : '编辑未生效',
+      saveStatus: 'done',
+      saveDetail: '未写入，无需保存',
+    };
+  }
+  if (outcome === 'cancelled') {
+    return {
+      runStatus: 'cancelled',
+      changed: false,
+      result: '已取消，未保存修改',
+      editStatus: 'done',
+      editDetail: '未落盘的修改已放弃',
+      saveStatus: 'done',
+      saveDetail: '已取消，未执行保存',
+    };
+  }
+  if (outcome === 'rolled_back') {
+    const text = '保存失败，已回滚未保存修改';
+    return {
+      runStatus: 'rolled_back',
+      changed: false,
+      result: text,
+      editStatus: 'done',
+      editDetail: '未保存的修改已回滚',
+      saveStatus: 'failed',
+      saveDetail: text,
+    };
+  }
+  return {
+    runStatus: 'blocked',
+    changed: false,
+    result: '执行结果状态未确认',
+    editStatus: 'failed',
+    editDetail: '请查看错误说明',
+    saveStatus: 'failed',
+    saveDetail: '未确认落盘',
+  };
 }
 
 function executionSummary(run) {
-  return statusLabel(run.status) + (run.outcome === 'saved' ? ' · 文档已更新' : run.outcome === 'noop' ? ' · 纯咨询' : '');
+  if (run.outcome === 'saved') return statusLabel(run.status) + ' · ' + (run.result || '文档已保存');
+  if (run.outcome === 'noop') return statusLabel(run.status) + ' · ' + (run.result || '本轮未写入文档');
+  return statusLabel(run.status);
 }
 
 function isTerminal(status) {

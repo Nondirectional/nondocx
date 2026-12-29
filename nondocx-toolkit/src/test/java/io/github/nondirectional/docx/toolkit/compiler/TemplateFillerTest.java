@@ -42,6 +42,7 @@ class TemplateFillerTest {
       assertThat(doc.paragraph(0).runs()).hasSize(2);
       assertThat(doc.paragraph(0).runs().get(1).text()).isEmpty();
       assertThat(result.warnings()).isEmpty();
+      assertThat(result.writeApplied()).isTrue();
     } finally {
       doc.close();
     }
@@ -57,6 +58,7 @@ class TemplateFillerTest {
       assertThat(result.placeholdersFilled()).isEqualTo(1);
       assertThat(doc.paragraph(0).text()).isEqualTo("甲方：甲公司，乙方：{{party_b}}");
       assertThat(result.warnings()).anyMatch(w -> w.contains("party_b"));
+      assertThat(result.writeApplied()).isTrue();
     } finally {
       doc.close();
     }
@@ -85,6 +87,7 @@ class TemplateFillerTest {
       // falsy 块（draft 缺失）：整块删除
       assertThat(doc.paragraphs()).hasSize(2);
       assertThat(result.paragraphsDropped()).isEqualTo(5); // urgent 2 标记行 + draft 标记/内容/标记 3 段
+      assertThat(result.writeApplied()).isTrue();
     } finally {
       doc.close();
     }
@@ -152,6 +155,7 @@ class TemplateFillerTest {
       assertThat(table.rows()).hasSize(4);
       assertThat(result.rowsExpanded()).isEqualTo(2);
       assertThat(result.placeholdersFilled()).isEqualTo(5); // 2×(name+qty) + total
+      assertThat(result.writeApplied()).isTrue();
       doc.save(file);
     } finally {
       doc.close();
@@ -211,6 +215,130 @@ class TemplateFillerTest {
       assertThat(t2.rows()).hasSize(1);
       assertThat(t2.row(0).cell(0).text()).contains("{{#broken}}");
       assertThat(result.warnings()).anyMatch(w -> w.contains("broken"));
+      assertThat(result.writeApplied()).isTrue();
+    } finally {
+      doc.close();
+    }
+  }
+
+  @Test
+  void emptyListRowRemovalSetsWriteAppliedWithZeroBusinessCountsAndSurvivesReopen(@TempDir Path tmp)
+      throws Exception {
+    Path file = tmp.resolve("empty-row.docx");
+    Document doc = Docx.create();
+    try {
+      Table table = doc.addTable();
+      table.row(r -> r.cell("表头"));
+      table.row(r -> r.cell("{{#items}}{{name}}"));
+
+      TemplateFiller.FillResult result = TemplateFiller.fill(doc, Map.of("items", List.of()));
+
+      // 空列表删行不增加 rows/filled/dropped 三项业务计数，但确实删除了 XML 行
+      assertThat(result.placeholdersFilled()).isZero();
+      assertThat(result.rowsExpanded()).isZero();
+      assertThat(result.paragraphsDropped()).isZero();
+      assertThat(result.writeApplied()).isTrue();
+      assertThat(table.rows()).hasSize(1);
+      doc.save(file);
+    } finally {
+      doc.close();
+    }
+    try (Document reopened = Docx.open(file)) {
+      assertThat(reopened.tables().get(0).rows()).hasSize(1);
+      assertThat(reopened.tables().get(0).row(0).cell(0).text()).isEqualTo("表头");
+    }
+  }
+
+  @Test
+  void pureMissingKeyAndKeptNonListRowDoNotReportWriteApplied() {
+    Document doc = Docx.create();
+    try {
+      doc.addParagraph("甲方：{{name}}");
+      Table table = doc.addTable();
+      table.row(r -> r.cell("{{#broken}}{{missingField}}"));
+
+      TemplateFiller.FillResult result =
+          TemplateFiller.fill(doc, Map.of("broken", "不是列表", "other", 1));
+
+      assertThat(result.placeholdersFilled()).isZero();
+      assertThat(result.rowsExpanded()).isZero();
+      assertThat(result.paragraphsDropped()).isZero();
+      assertThat(result.writeApplied()).isFalse();
+      assertThat(result.warnings()).isNotEmpty();
+      assertThat(doc.paragraph(0).text()).isEqualTo("甲方：{{name}}");
+      assertThat(table.row(0).cell(0).text()).contains("{{#broken}}").contains("{{missingField}}");
+    } finally {
+      doc.close();
+    }
+  }
+
+  @Test
+  void missingSectionKeyStillDropsParagraphsAndReportsWriteApplied() {
+    Document doc = Docx.create();
+    try {
+      doc.addParagraph("{{#missingSection}}");
+      doc.addParagraph("块内容");
+      doc.addParagraph("{{/missingSection}}");
+
+      TemplateFiller.FillResult result = TemplateFiller.fill(doc, Map.of("other", 1));
+
+      assertThat(result.paragraphsDropped()).isEqualTo(3);
+      assertThat(result.writeApplied()).isTrue();
+      assertThat(doc.paragraphs()).isEmpty();
+    } finally {
+      doc.close();
+    }
+  }
+
+  @Test
+  void scalarEmptyStringAndParagraphWithoutRunsHandleWriteFlagAccurately() {
+    Document doc = Docx.create();
+    try {
+      doc.addParagraph("{{k}}");
+      Paragraph hyperlinkOnly = doc.addParagraph();
+      hyperlinkOnly.addHyperlink("{{link}}", "https://example.com");
+      Paragraph hyperlinkBlank = doc.addParagraph();
+      hyperlinkBlank.addHyperlink("{{emptyLink}}", "https://example.com");
+
+      TemplateFiller.FillResult result =
+          TemplateFiller.fill(doc, Map.of("k", "", "link", "替换超链接文本", "emptyLink", ""));
+
+      assertThat(result.writeApplied()).isTrue();
+      assertThat(doc.paragraph(0).text()).isEmpty();
+      assertThat(doc.paragraph(1).runs()).isNotEmpty();
+      assertThat(doc.paragraph(1).runs().get(0).text()).isEqualTo("替换超链接文本");
+
+      // runs 为空且替换结果也是空串时，没有 addRun/text 写入，不应误报 writeApplied
+      Document blankOnly = Docx.create();
+      try {
+        Paragraph only = blankOnly.addParagraph();
+        only.addHyperlink("{{emptyLink}}", "https://example.com");
+        TemplateFiller.FillResult blankResult =
+            TemplateFiller.fill(blankOnly, Map.of("emptyLink", ""));
+        assertThat(blankResult.placeholdersFilled()).isEqualTo(1);
+        assertThat(blankResult.writeApplied()).isFalse();
+      } finally {
+        blankOnly.close();
+      }
+    } finally {
+      doc.close();
+    }
+  }
+
+  @Test
+  void documentWithoutPlaceholdersDoesNotReportWriteApplied() {
+    Document doc = Docx.create();
+    try {
+      doc.addParagraph("纯文本段落");
+      doc.addTable().row(r -> r.cell("普通单元格"));
+
+      TemplateFiller.FillResult result = TemplateFiller.fill(doc, Map.of("name", "甲"));
+
+      assertThat(result.placeholdersFilled()).isZero();
+      assertThat(result.rowsExpanded()).isZero();
+      assertThat(result.paragraphsDropped()).isZero();
+      assertThat(result.warnings()).isEmpty();
+      assertThat(result.writeApplied()).isFalse();
     } finally {
       doc.close();
     }

@@ -1134,6 +1134,19 @@ comment_id=0` → review 达成），27 条既有任务零退化；模型把读�
    - 回复写入修正第一期 `toEndToken()` 未越过元素 END 导致子标记嵌进父标记/父 run 的缺陷：子 start 紧跟父 start；子 end 与独立 `w:r`（含 `w:commentReference`）依次紧跟父引用 run。Java 允许多级回复（`A,C,B,D` 起点序，直接父关系看 `paraIdParent`），拒绝路径不补父 `paraId`、零副作用；历史坏文档 `list/get` 容错读。
    - compiler `comment.reply` 仍只回根批注（`comment_id` 兼容 `"3"`/`"#3"`），预检增调 `validateReplyTarget` 并在整批规划后、返回 `dryRun` 前做与顺序无关的冲突检查：同批 `delete` 覆盖父起点段、或 `table.set_cell` 改含父起点首段的格，两种顺序均 `invalid_argument` 整批拒绝；同根多回复、父锚点保留的普通范围替换允许同批。
 
+### 6.20 第三期：批次失败恢复与文档安全保存（2026-12-29）
+
+> 本节为第三期落地的现行契约。第一、二期的锚点格式、结构预检、文本保真与批注回复结构规则保持不变；
+> §3.5 等早期提案中「本轮 dirty 即 flush / 写工具一律置 dirty 即保存」的表述由本节及 `agent-single.md` 现行契约取代；
+> 历史评测记录（§6.1–§6.18）不改写。本阶段同样**不增加模型可调用的保存工具**，compiler 面仍为 8 入口、full 面仍为 58 入口。
+
+1. **三个完成时点分离**：① 编译器批次成功（修改完整进入当前会话，未落盘）；② 本轮决定保存（`AgentEvent.Complete` 时确认会话可信、未取消且本轮有成功写入）；③ 目标文件已替换（同目录 `ATOMIC_MOVE` 成功返回）。`generation`（文档实例代次）、`viewId`（一次读取）、`compilerWriteCount`（编译器成功写入次数）与 OnlyOffice key（磁盘预览版本）各司其职，不再互相替代。`demo` 只在③发生后更新 `DocSession.currentKey` 并发送一次 `doc_changed`。
+2. **预检一次、写前预开内存备用树，成功不换实例，失败才换代**：`CompilerTools` 的 `edit_document`/`fill_template` 通过 `PatchEngine.applyFromRead(..., Runnable beforeExecute)`（7 参公开协作重载，旧 6 参委托 `null`）把备用准备插在全部预检与 `checkReplyConflicts` 之后、`dryRun` 返回之后、执行循环之前。预演与预检拒绝 0 备份；`author` 空白判断从 `trim().isEmpty()` 对齐为 core 的 `isBlank()`（U+3000 全角空格预检拒绝，保留 `trim()` 返回值整理）。备用树经内存 `save(OutputStream) → Docx.open(InputStream)` 完整包往返构造，不碰磁盘临时文件、不注册新句柄。正常成功仍在原 `Document.raw()` 上工作（无关 `RunRef` 有效），关闭备用件；执行期异常（`PatchEngine.PatchExecutionException` 携带 0 起始 `opIndex`）用备用件 `replaceSessionDocument` 换回，句柄不变、`generation` 只 +1、旧位置快照与 resolver 失效，返回 `batch_rolled_back`（保留前批成功写入计数）。
+3. **诚实区分备份/恢复失败，禁止静默降级**：写包尚未开始即失败的准备错误返回 `backup_failed`（句柄、快照、代次、计数不变，可继续用）；写包一旦开始（POI 写包可能已提交部件）或备用 `Docx.open` 失败，以及恢复换入/关键会话状态更新失败，都执行会话隔离（逐项尽力移除 sessions/代次/引用/写入计数并按对象身份去重关闭本次相关树），返回 `session_invalidated`（无可用新代次，`writeApplied=false`，message 明示未保存内容可能丢失、需重新打开文件）。大图/大文档也**不自动退回无保护执行**。
+4. **`writeApplied` 与 `compilerWriteCount` 驱动保存，而非工具名或回执文案**：`TemplateFiller.FillResult` 新增 `writeApplied`，从真实写分支（`removeParagraph`、`removeRow`、`copyRowTo`、`rewriteParagraphText`）记录——空列表删模板行虽三业务计数为 0 仍为 `true`，纯缺键 warning 无写入为 `false`（但成功返回仍清位置快照）。`SessionTools` 公开 Java 只读方法 `compilerWriteCount(String docId)`（无 `@ToolDef`；句柄失效抛 `IllegalArgumentException`，换代不重置、关闭/隔离释放），与 `CompilerTools` 共享 `CompilerWriteTracker`（在回执构造前记录）。demo 在 `afterToolCall` 只对其他非只读写工具置保守 `otherWriteDirty`（保留 full 部分成功），三个 compiler 写工具改看 `当前 compilerWriteCount > 轮首计数`。
+5. **Java 安全保存与异常分类**：core 新增 `Document.saveAtomically(Path)`（实现于包内 `AtomicPathSave`，原 `save(File/Path/OutputStream)` 契约不变），同目录唯一暂存 + 关闭 + `Docx.open` 验证 + POSIX 权限位复制（覆盖时）+ `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`。移动前失败/不支持原子移动抛 `DocxIOException`（原文件不变）；移动结果无法确认抛子类 `DocxSaveUncertainException`（禁止回写旧内存或声称已回滚）。POI 5.2.5 `write` 可能吞流 `IOException` 且后续异常丢 cause，`TrackingOutputStream` 记录首次流异常补为 cause。`SessionTools.saveAtomically(String, Path)`（Java 方法，自动建父目录）与 `save_docx`（返回 `save_failed`，`data.targetState=unchanged|unknown`）默认走它；demo `DocumentTools` 直接调 Java 方法构建 `SaveOutcome`，不再解析保存回执字符串猜成败。
+6. **demo 轮末状态机与前端一致**：轮末处理收敛到可独立测试的轮末逻辑，以 `turnId` 与完成标记幂等（重复 Complete 最多一次保存、一个 `edit_outcome`、一次 `doc_changed`）。进入轮末采样一次取消状态；决定保存后以 `saver.apply(false)` 调用保存，此后迟到取消不能撤销已开始保存。句柄失效、恢复/重开失败、移动结果未知、Agent Complete 前异常退出均发 `error` 帧如实说明（只有确认从磁盘原件重开成功才报告回滚/取消恢复；unknown 停用当前内存句柄，下轮重新 `openCurrentDocument`）。`edit_outcome` 保留 `turnId/status/changed/qualityReport/error` 并增可选 `writeIssue`（`none/failed/unknown`，由精简前原始回执驱动）。上传/重置的 `replaceWith`+换 key+关旧句柄重开与 `/api/chat` 共用 `DemoServer.documentMutex()` 互斥，`/api/cancel` 免锁可达；`clearMemory` 关闭旧句柄并从磁盘打开全新句柄，`current_document` 同时校验句柄存在与 `getDocument` 非空。`app.js` 实时与回放共用 `reduceTimelineEvent` 的纯派生逻辑，按 `status + writeIssue` 渲染权威文案（`noop` 显示「本轮未写入文档」、纯失败补充「编辑未生效」而不显示「保存失败」，混合成功显示「已保存成功的修改，另有操作失败」等），`isReadonlyTool` 与后端对齐。
+
 ---
 
 ## 7. 明确不做什么

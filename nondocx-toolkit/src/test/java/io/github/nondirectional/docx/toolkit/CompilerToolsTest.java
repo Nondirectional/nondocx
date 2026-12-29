@@ -14,8 +14,12 @@ import io.github.nondirectional.docx.toolkit.result.ToolResultCode;
 import io.github.nondirectional.docx.toolkit.result.ToolResultParser;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.apache.poi.xwpf.usermodel.XWPFParagraph;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -1698,6 +1702,242 @@ class CompilerToolsTest {
           .isTrue();
     } finally {
       tk.session.closeDocx(docId);
+    }
+  }
+
+  // ==================== 第三期批次恢复复现（A0：R1–R3 目标契约） ====================
+
+  @Test
+  void r1EditExecutionFailureRollsBackBatchAndKeepsPriorSuccessfulEdit() throws Exception {
+    DocxToolkit tk = new DocxToolkit();
+    Map<String, Document> sessions = tk.session.sharedSessions();
+    Map<String, Long> generations = tk.session.sharedGenerations();
+    ReferenceContext ref = tk.session.sharedReferences();
+    String docId = "doc-r1";
+
+    ArmedInsertDocument poi = new ArmedInsertDocument();
+    Document initial = new Document(poi);
+    while (!initial.paragraphs().isEmpty()) {
+      initial.removeParagraph(0);
+    }
+    initial.addParagraph("初稿");
+    sessions.put(docId, initial);
+    generations.put(docId, 1L);
+
+    try {
+      // 批次甲正式成功但不落盘：会话里是“初稿、批次甲”，代次仍为 1。
+      String first =
+          tk.compiler.editDocument(
+              docId,
+              List.of(Map.of("op", "insert", "position", "end", "block", "批次甲")),
+              false,
+              null,
+              1);
+      ToolResultParser.Snapshot firstParsed = ToolResultParser.parse(first);
+      assertThat(firstParsed).isNotNull();
+      assertThat(firstParsed.success()).isTrue();
+      assertThat(generations.get(docId)).isEqualTo(1L);
+
+      // 批次乙执行前有一次有效读取快照，用于验证失败恢复后旧读取快照失效。
+      tk.compiler.readDocument(docId, null);
+      ReadSnapshot snapshotBeforeFailure = ref.readSnapshot(docId);
+      assertThat(snapshotBeforeFailure).isNotNull();
+
+      // 武装子类：批次乙第一条 op 建段成功，第二条 op 在 super.createParagraph() 已建出空段后中断。
+      poi.armSecondCreateFailure();
+      List<Map<String, Object>> batchB =
+          List.of(
+              Map.of("op", "insert", "position", "end", "block", "批次乙"),
+              Map.of("op", "insert", "position", "end", "block", "第二条末尾段"));
+      String raw = tk.compiler.editDocument(docId, batchB, false, null, 1);
+
+      ToolResultParser.Snapshot parsed = ToolResultParser.parse(raw);
+      assertThat(parsed).isNotNull();
+      assertThat(parsed.success()).isFalse();
+      assertThat(parsed.code()).isEqualTo(ToolResultCode.BATCH_ROLLED_BACK);
+      assertThat(parsed.message()).contains("read_document").doesNotContain("可能部分修改");
+      assertThat(parsed.dataText()).isNotNull();
+      JsonNode data = MAPPER.readTree(parsed.dataText());
+      assertThat(data.get("writeApplied").asBoolean()).isFalse();
+      assertThat(data.get("generation").asLong()).isEqualTo(2L);
+      assertThat(data.get("opIndex").asInt()).isEqualTo(1);
+      assertThat(data.get("phase").asText()).isEqualTo("execute");
+
+      // 必须经会话重新取当前文档，不查已被替换的旧 Document 变量。
+      Document current = tk.session.getDocument(docId);
+      assertThat(current).isNotNull();
+      assertThat(textsOf(current)).containsExactly("初稿", "批次甲");
+      assertThat(generations.get(docId)).isEqualTo(2L);
+      assertThat(ref.readSnapshot(docId)).isNull();
+    } finally {
+      Document current = sessions.get(docId);
+      if (current != null) {
+        current.close();
+      }
+    }
+  }
+
+  @Test
+  void r2BlankAuthorRejectedInDryRunAndExecuteKeepingSnapshot() throws Exception {
+    DocxToolkit tk = new DocxToolkit();
+    Map<String, Document> sessions = tk.session.sharedSessions();
+    Map<String, Long> generations = tk.session.sharedGenerations();
+    ReferenceContext ref = tk.session.sharedReferences();
+    String docId = "doc-r2";
+
+    try (Document seedDoc = Docx.create()) {
+      seedDoc.addParagraph("初稿");
+      sessions.put(docId, seedDoc);
+      generations.put(docId, 1L);
+
+      String readRaw = tk.compiler.readDocument(docId, null);
+      ReadSnapshot snapshotBefore = ref.readSnapshot(docId);
+      assertThat(snapshotBefore).isNotNull();
+      String markdown =
+          MAPPER.readTree(ToolResultParser.parse(readRaw).dataText()).get("markdown").asText();
+      ReadSnapshot latestSnapshot = snapshotBefore;
+      var matcher = Pattern.compile("p[0-9]+@[0-9a-f]{16}").matcher(markdown);
+      assertThat(matcher.find()).isTrue();
+      String token = matcher.group();
+
+      for (String badAuthor : List.of("\u3000", " ", "\t")) {
+        Map<String, Object> insertYi = Map.of("op", "insert", "position", "end", "block", "乙");
+        List<Map<String, Object>> commentBatch =
+            List.of(
+                insertYi,
+                Map.of("op", "comment.add", "anchor", token, "text", "批注内容", "author", badAuthor));
+        List<Map<String, Object>> trackedBatch =
+            List.of(
+                insertYi,
+                Map.of(
+                    "op", "tracked.replace",
+                    "anchor", token,
+                    "find", "初",
+                    "text", "终",
+                    "author", badAuthor));
+
+        for (List<Map<String, Object>> batch : List.of(commentBatch, trackedBatch)) {
+          for (boolean dryRun : List.of(true, false)) {
+            String raw = tk.compiler.editDocument(docId, batch, dryRun, null, 1);
+            ToolResultParser.Snapshot parsed = ToolResultParser.parse(raw);
+            assertThat(parsed).isNotNull();
+            assertThat(parsed.success())
+                .as("dryRun=%s author=%s", dryRun, escapeForLabel(badAuthor))
+                .isFalse();
+            assertThat(parsed.code())
+                .as("dryRun=%s author=%s", dryRun, escapeForLabel(badAuthor))
+                .isEqualTo(ToolResultCode.INVALID_ARGUMENT);
+            assertThat(generations.get(docId)).isEqualTo(1L);
+            assertThat(ref.readSnapshot(docId)).isSameAs(latestSnapshot);
+            assertThat(textsOf(tk.session.getDocument(docId))).containsExactly("初稿");
+          }
+        }
+      }
+
+      // 有效读取未被预检拒绝消耗：同一 token 可直接做合法正式写入。
+      String valid =
+          tk.compiler.editDocument(
+              docId,
+              List.of(
+                  Map.of(
+                      "op", "comment.add",
+                      "anchor", token,
+                      "text", "合法批注",
+                      "author", "审阅员")),
+              false,
+              null,
+              1);
+      assertThat(ToolResultParser.parse(valid).success()).isTrue();
+    } finally {
+      sessions.remove(docId);
+    }
+  }
+
+  @Test
+  void r3FillTemplateFailureRollsBackPartialWrites() throws Exception {
+    DocxToolkit tk = new DocxToolkit();
+    Map<String, Document> sessions = tk.session.sharedSessions();
+    Map<String, Long> generations = tk.session.sharedGenerations();
+    String docId = "doc-r3";
+
+    Document doc = Docx.create();
+    while (!doc.paragraphs().isEmpty()) {
+      doc.removeParagraph(0);
+    }
+    doc.addParagraph("前文保留");
+    doc.addParagraph("{{first}}");
+    doc.addParagraph("{{last}}");
+    sessions.put(docId, doc);
+    generations.put(docId, 1L);
+
+    try {
+      Object failingValue =
+          new Object() {
+            @Override
+            public String toString() {
+              throw new IllegalStateException("模拟模板值求值异常");
+            }
+          };
+      Map<String, Object> data = new LinkedHashMap<>();
+      data.put("first", "已改");
+      data.put("last", failingValue);
+
+      String raw = tk.compiler.fillTemplate(docId, data, 1);
+      ToolResultParser.Snapshot parsed = ToolResultParser.parse(raw);
+      assertThat(parsed).isNotNull();
+      assertThat(parsed.success()).isFalse();
+      assertThat(parsed.code()).isEqualTo(ToolResultCode.BATCH_ROLLED_BACK);
+      assertThat(parsed.dataText()).isNotNull();
+      JsonNode resultData = MAPPER.readTree(parsed.dataText());
+      assertThat(resultData.get("writeApplied").asBoolean()).isFalse();
+      assertThat(resultData.get("generation").asLong()).isEqualTo(2L);
+      assertThat(resultData.get("phase").asText()).isEqualTo("fill");
+      assertThat(resultData.has("opIndex")).isFalse();
+      assertThat(parsed.message()).doesNotContain("可能部分修改");
+      assertThat(generations.get(docId)).isEqualTo(2L);
+
+      Document current = tk.session.getDocument(docId);
+      assertThat(textsOf(current)).containsExactly("前文保留", "{{first}}", "{{last}}");
+    } finally {
+      Document current = sessions.remove(docId);
+      if (current != null) {
+        current.close();
+      }
+    }
+  }
+
+  private static List<String> textsOf(Document doc) {
+    List<String> out = new ArrayList<>();
+    for (io.github.nondirectional.docx.core.api.text.Paragraph p : doc.paragraphs()) {
+      out.add(p.text());
+    }
+    return out;
+  }
+
+  private static String escapeForLabel(String s) {
+    return s.replace("\u3000", "<U+3000>").replace("\t", "<TAB>");
+  }
+
+  /** 测试专用 POI 子类：武装后第 2 次 createParagraph 在 super 已建出空段后抛异常。 */
+  private static final class ArmedInsertDocument extends XWPFDocument {
+    private boolean armed;
+    private int createsSinceArmed;
+
+    void armSecondCreateFailure() {
+      this.armed = true;
+      this.createsSinceArmed = 0;
+    }
+
+    @Override
+    public XWPFParagraph createParagraph() {
+      XWPFParagraph created = super.createParagraph();
+      if (armed) {
+        createsSinceArmed++;
+        if (createsSinceArmed == 2) {
+          throw new IllegalStateException("第二条执行中止（测试注入）");
+        }
+      }
+      return created;
     }
   }
 

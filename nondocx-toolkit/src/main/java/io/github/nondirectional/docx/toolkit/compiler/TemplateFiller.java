@@ -60,13 +60,38 @@ public final class TemplateFiller {
     private final int rowsExpanded;
     private final int paragraphsDropped;
     private final List<String> warnings;
+    private final boolean writeApplied;
 
     FillResult(
         int placeholdersFilled, int rowsExpanded, int paragraphsDropped, List<String> warnings) {
+      this(
+          placeholdersFilled,
+          rowsExpanded,
+          paragraphsDropped,
+          warnings,
+          placeholdersFilled > 0 || rowsExpanded > 0 || paragraphsDropped > 0);
+    }
+
+    FillResult(
+        int placeholdersFilled,
+        int rowsExpanded,
+        int paragraphsDropped,
+        List<String> warnings,
+        boolean writeApplied) {
       this.placeholdersFilled = placeholdersFilled;
       this.rowsExpanded = rowsExpanded;
       this.paragraphsDropped = paragraphsDropped;
       this.warnings = List.copyOf(warnings);
+      this.writeApplied = writeApplied;
+    }
+
+    /**
+     * 本次填充是否实际触发了文档写入（段落改写、删段、复制行或删行）。
+     *
+     * <p>独立于上述三项业务计数：空列表删模板行时计数可以全为 0，但本字段仍为 true； 仅缺键警告且未发生任何写调用时为 false。
+     */
+    public boolean writeApplied() {
+      return writeApplied;
     }
 
     /** 完成值替换的占位符个数。 */
@@ -96,6 +121,7 @@ public final class TemplateFiller {
     int filled;
     int rows;
     int dropped;
+    boolean writeApplied;
     final List<String> warnings = new java.util.ArrayList<>();
 
     void warn(String message) {
@@ -116,7 +142,7 @@ public final class TemplateFiller {
     Counters c = new Counters();
     fillBody(doc, data, c);
     fillTables(doc, data, c);
-    return new FillResult(c.filled, c.rows, c.dropped, c.warnings);
+    return new FillResult(c.filled, c.rows, c.dropped, c.warnings, c.writeApplied);
   }
 
   // ==================== 正文：条件块 + 值替换 ====================
@@ -159,6 +185,7 @@ public final class TemplateFiller {
     // 自底向上删除，低索引不受影响
     for (Integer index : drop.descendingSet()) {
       doc.removeParagraph(index);
+      c.writeApplied = true;
     }
   }
 
@@ -196,6 +223,7 @@ public final class TemplateFiller {
         List<?> items = (List<?>) value;
         if (items.isEmpty()) {
           table.removeRow(rowIndex);
+          c.writeApplied = true;
           c.warn("表格行区段 {{" + sectionKey + "}} 为空列表，模板行已删除");
           continue;
         }
@@ -203,11 +231,13 @@ public final class TemplateFiller {
         for (Object item : items) {
           Map<String, Object> merged = mergedScope(data, item);
           Row copy = table.copyRowTo(rowIndex, insertAt);
+          c.writeApplied = true;
           fillRowValues(copy, merged, c);
           insertAt++;
           c.rows++;
         }
         table.removeRow(rowIndex);
+        c.writeApplied = true;
         // 删除模板行后复制行整体前移一位，从复制区之后继续扫描
         rowIndex = insertAt - 1;
       }
@@ -292,7 +322,7 @@ public final class TemplateFiller {
     }
     m.appendTail(sb);
     if (changed) {
-      rewriteParagraphText(p, sb.toString());
+      rewriteParagraphText(p, sb.toString(), c);
     }
   }
 
@@ -302,15 +332,17 @@ public final class TemplateFiller {
    * <p>不用「删光重建单 run」：重建需要克隆样式，而 {@code Run.font()} 写侧是四槽同写，会把西文字体名 写进 eastAsia 槽污染中文；首 run
    * 承载避开样式复制。被清空的 run 留在 XML 里（无文本，无害）。
    */
-  private static void rewriteParagraphText(Paragraph p, String newText) {
+  private static void rewriteParagraphText(Paragraph p, String newText, Counters c) {
     List<Run> runs = p.runs();
     if (runs.isEmpty()) {
       if (!newText.isEmpty()) {
         p.addRun(newText);
+        c.writeApplied = true;
       }
       return;
     }
     runs.get(0).text(newText);
+    c.writeApplied = true;
     for (int i = 1; i < runs.size(); i++) {
       runs.get(i).text("");
     }

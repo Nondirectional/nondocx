@@ -131,7 +131,8 @@ public final class DocxToolkit {
             session.sharedSeq(),
             session.sharedReferences(),
             session.sharedGenerations(),
-            qualityCheck);
+            qualityCheck,
+            session.sharedWriteTracker());
     // 能力契约工具无会话状态，持有 9 个文档工具实例用于反射收集能力元数据。
     this.capability =
         new CapabilityTools(

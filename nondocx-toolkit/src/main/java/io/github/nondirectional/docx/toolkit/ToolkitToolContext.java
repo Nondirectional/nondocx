@@ -65,6 +65,9 @@ public abstract class ToolkitToolContext {
   /** docId 对应的 toolkit 会话代次。 */
   protected final Map<String, Long> generations;
 
+  /** 编译器成功写入计数器；门面装配时由会话源头共享给各工具。 */
+  final CompilerWriteTracker writeTracker;
+
   /**
    * 创建一份<b>独立</b>的会话状态（拥有自己的 sessions/seq）。
    *
@@ -72,10 +75,7 @@ public abstract class ToolkitToolContext {
    * 把同一份注入给其它工具类。
    */
   ToolkitToolContext() {
-    this.sessions = new HashMap<>();
-    this.seq = new AtomicInteger();
-    this.references = new ReferenceContext();
-    this.generations = new HashMap<>();
+    this(new HashMap<>(), new AtomicInteger(), new ReferenceContext(), new HashMap<>());
   }
 
   /**
@@ -98,10 +98,22 @@ public abstract class ToolkitToolContext {
       AtomicInteger sharedSeq,
       ReferenceContext sharedReferences,
       Map<String, Long> sharedGenerations) {
+    this(
+        sharedSessions, sharedSeq, sharedReferences, sharedGenerations, new CompilerWriteTracker());
+  }
+
+  /** 复用共享会话状态并指定共享的编译器写入计数器。 */
+  ToolkitToolContext(
+      Map<String, Document> sharedSessions,
+      AtomicInteger sharedSeq,
+      ReferenceContext sharedReferences,
+      Map<String, Long> sharedGenerations,
+      CompilerWriteTracker writeTracker) {
     this.sessions = sharedSessions;
     this.seq = sharedSeq;
     this.references = sharedReferences;
     this.generations = sharedGenerations;
+    this.writeTracker = writeTracker;
   }
 
   // ==================== 状态相关：按 docId 取活文档 / 错误串 ====================
@@ -233,8 +245,12 @@ public abstract class ToolkitToolContext {
   /**
    * 用一份新 Document 替换会话中该 docId 的文档，<b>docId 保持不变</b>。
    *
-   * <p>语义：关闭并丢弃内存里的旧文档，generation 递增以使 {@link ReferenceContext} 中该文档的旧元素引用失效。供 {@code
-   * SessionTools.reopen}（磁盘重开）与 {@code CompilerTools.createDocument}（编译替换）共用——两者都是「同一个会话句柄背后换一份文档」。
+   * <p>语义：替换会话文档、generation 递增并清除 {@link ReferenceContext} 引用，最后关闭旧文档。供 {@code
+   * SessionTools.reopen}（磁盘重开）、{@code CompilerTools.createDocument}（编译替换）与批次恢复换入共用。
+   *
+   * <p>异常契约：{@code sessions}/{@code generations}/{@code references} 的关键状态更新异常不吞，向外抛给调用方隔离； {@code
+   * old.close()} 放在最后并吞掉 {@link RuntimeException}。因此本方法一旦抛异常，{@code old} 保证尚未被本方法关闭，
+   * 调用方可安全接管关闭（绝不重复 close）。
    *
    * @param docId 文档句柄（保持不变）
    * @param fresh 新的活文档（不能为 {@code null}；调用方应先成功构造它，失败路径不触碰会话）
@@ -246,11 +262,55 @@ public abstract class ToolkitToolContext {
     Document old = sessions.put(docId, fresh);
     generations.merge(docId, 1L, Long::sum);
     references.invalidate(docId);
-    if (old != null) {
+    // 必须最后关闭旧树：前面任一步抛异常时 old 未被本方法关闭，调用方可接管关闭一次。
+    if (old != null && old != fresh) {
       try {
         old.close();
       } catch (RuntimeException ignored) {
-        // 旧文档关闭失败不影响换血语义：sessions/generation/refs 已更新
+        // 旧文档清理异常不影响已确认的换血结果
+      }
+    }
+  }
+
+  /**
+   * 隔离指定会话句柄：逐项尽力移除会话文档、代次、写入计数与引用缓存。
+   *
+   * <p>每一步单独捕获 {@link RuntimeException}，绝不因某一步失败（如自定义 Map 或引用上下文抛错）而跳过其余清理； 若传入 {@code main}
+   * 非空，收集到的清理异常作为 suppressed 附加到 {@code main}。隔离完成后句柄从 {@code sessions} 移除，后续工具层的读、写、保存均无法继续使用旧
+   * ID。其他句柄不受影响。
+   *
+   * @param docId 要隔离的句柄
+   * @param main 触发隔离的主异常（可为 {@code null}）
+   */
+  final void invalidateSession(String docId, Throwable main) {
+    invalidateStep(
+        main,
+        () -> {
+          sessions.remove(docId);
+        });
+    invalidateStep(
+        main,
+        () -> {
+          generations.remove(docId);
+        });
+    invalidateStep(
+        main,
+        () -> {
+          writeTracker.remove(docId);
+        });
+    invalidateStep(
+        main,
+        () -> {
+          references.invalidate(docId);
+        });
+  }
+
+  private static void invalidateStep(Throwable main, Runnable step) {
+    try {
+      step.run();
+    } catch (RuntimeException e) {
+      if (main != null && e != main) {
+        main.addSuppressed(e);
       }
     }
   }

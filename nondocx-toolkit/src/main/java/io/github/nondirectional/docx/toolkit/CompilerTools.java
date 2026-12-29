@@ -24,9 +24,13 @@ import io.github.nondirectional.docx.toolkit.result.ToolResultRenderer;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * 编译器工具组（第 9 组，实验性）：「文档 IR + 编译器」路线的 Agent 入口。
@@ -47,7 +51,22 @@ import java.util.Map;
  */
 public final class CompilerTools extends ToolkitToolContext {
 
+  /** 包内工厂接缝：测试可注入自定义 {@link BatchRecovery} 统计备份次数或注入故障。 */
+  @FunctionalInterface
+  interface BatchRecoveryFactory {
+    BatchRecovery create(ToolkitToolContext context, String docId, Document original);
+  }
+
+  /** 包内质检接缝：默认走 {@link QualityCheckTools#runAllChecks}，测试可注入崩溃验证非阻断。 */
+  @FunctionalInterface
+  interface QualityRunner {
+    List<QualityCheckTools.CheckResult> run(Document doc);
+  }
+
   private final QualityCheckTools qualityCheck;
+  private BatchRecoveryFactory batchRecoveryFactory = BatchRecovery::new;
+  private QualityRunner qualityRunner;
+  private Function<ToolResult<?>, String> resultRenderer = ToolResultRenderer::render;
 
   /**
    * @param sharedSessions 门面注入的共享会话
@@ -62,8 +81,41 @@ public final class CompilerTools extends ToolkitToolContext {
       io.github.nondirectional.docx.toolkit.ref.ReferenceContext sharedReferences,
       Map<String, Long> sharedGenerations,
       QualityCheckTools qualityCheck) {
-    super(sharedSessions, sharedSeq, sharedReferences, sharedGenerations);
+    this(
+        sharedSessions,
+        sharedSeq,
+        sharedReferences,
+        sharedGenerations,
+        qualityCheck,
+        new CompilerWriteTracker());
+  }
+
+  /** 门面装配用：注入共享的编译器写入计数器，使 {@link SessionTools#compilerWriteCount} 可见。 */
+  CompilerTools(
+      Map<String, Document> sharedSessions,
+      java.util.concurrent.atomic.AtomicInteger sharedSeq,
+      io.github.nondirectional.docx.toolkit.ref.ReferenceContext sharedReferences,
+      Map<String, Long> sharedGenerations,
+      QualityCheckTools qualityCheck,
+      CompilerWriteTracker writeTracker) {
+    super(sharedSessions, sharedSeq, sharedReferences, sharedGenerations, writeTracker);
     this.qualityCheck = qualityCheck;
+    this.qualityRunner = qualityCheck::runAllChecks;
+  }
+
+  /** 包内测试接缝：替换备份协作者工厂；传 {@code null} 恢复默认实现。 */
+  void setBatchRecoveryFactory(BatchRecoveryFactory factory) {
+    this.batchRecoveryFactory = factory == null ? BatchRecovery::new : factory;
+  }
+
+  /** 包内测试接缝：替换质检执行器；传 {@code null} 恢复默认实现。 */
+  void setQualityRunner(QualityRunner runner) {
+    this.qualityRunner = runner == null ? qualityCheck::runAllChecks : runner;
+  }
+
+  /** 包内测试接缝：替换回执渲染器（验证已提交写入的回执异常兜底）；传 {@code null} 恢复默认实现。 */
+  void setResultRenderer(Function<ToolResult<?>, String> renderer) {
+    this.resultRenderer = renderer == null ? ToolResultRenderer::render : renderer;
   }
 
   // ==================== 工具方法 ====================
@@ -84,7 +136,8 @@ public final class CompilerTools extends ToolkitToolContext {
               + "*斜体*、`代码`、<u>下划线</u>、- 无序列表、1. 有序列表、|表格|（首行为表头）。"
               + "style_profile=report-cn 时自动套中文报告排版（黑体标题、宋体小四正文、"
               + "1.5 倍行距、首行缩进 2 字符、表头加粗灰底）；plain 只做结构。"
-              + "新建/整篇重写文档时用它，不要逐段 insert。结果自带质量检查反馈（qualityIssues）。")
+              + "新建/整篇重写文档时用它，不要逐段 insert。结果自带质量检查反馈（qualityIssues）。"
+              + "成功发布后代次加 1 并带 writeApplied=true；若发布会话状态更新失败返回 session_invalidated（句柄不可再用，需重新打开文件）。")
   @ToolCapability(
       operation = CapabilityOperation.ADD,
       element = "document",
@@ -106,12 +159,15 @@ public final class CompilerTools extends ToolkitToolContext {
     if (doc == null) {
       return renderDocNotFound(docId);
     }
+    // profile 校验、解析与编译都在替换会话前：失败不触碰旧文档、不换代、不破坏旧快照、不计写入。
+    final DocumentCompiler.CompiledDocument compiled;
+    final StyleProfile chosenProfile;
     try {
-      StyleProfile profile =
+      StyleProfile resolved =
           styleProfile == null || styleProfile.isBlank()
               ? StyleProfile.builtin("report-cn")
               : StyleProfile.builtin(styleProfile.trim());
-      if (profile == null) {
+      if (resolved == null) {
         return renderInvalidArgument(
             "未知样式 profile: "
                 + styleProfile
@@ -119,35 +175,59 @@ public final class CompilerTools extends ToolkitToolContext {
                 + String.join("/", StyleProfile.builtins().keySet())
                 + "）");
       }
-      // 先完整解析+编译，成功后才替换会话——失败路径不触碰旧文档。
+      chosenProfile = resolved;
       MarkdownDoc parsed = MarkdownParser.parse(markdown);
-      DocumentCompiler.CompiledDocument compiled = DocumentCompiler.compile(parsed, profile);
-      replaceSessionDocument(docId, compiled.document());
-      Map<String, Object> data = new LinkedHashMap<>();
-      data.put("docId", docId);
-      data.put("generation", generations.getOrDefault(docId, 1L));
-      data.put("styleProfile", profile.name());
-      data.put("paragraphCount", compiled.paragraphCount());
-      data.put("tableCount", compiled.tableCount());
-      data.put("warnings", compiled.warnings());
-      String message =
-          "已用 Markdown 编译新文档并替换 "
-              + docId
-              + "：段落数 "
-              + compiled.paragraphCount()
-              + "，表格数 "
-              + compiled.tableCount()
-              + "，profile="
-              + profile.name()
-              + (compiled.warnings().isEmpty() ? "" : "，警告 " + compiled.warnings().size() + " 条")
-              + qualityPostCondition(data, document(docId));
-      return ToolResultRenderer.render(ToolResult.ok(data, message));
+      compiled = DocumentCompiler.compile(parsed, chosenProfile);
     } catch (IllegalArgumentException e) {
       return renderInvalidArgument(e.getMessage());
     } catch (RuntimeException e) {
       return ToolResultRenderer.render(
           ToolResult.fail(ToolResultCode.INVALID_ARGUMENT, "编译失败: " + rootMessage(e)));
     }
+
+    Document candidate = compiled.document();
+    try {
+      replaceSessionDocument(docId, candidate);
+    } catch (RuntimeException e) {
+      // 发布换入关键状态更新失败：隔离会话并身份去重关闭原树与未发布候选（各最多一次），绝不改报“编译失败”。
+      invalidateSession(docId, e);
+      closeDistinctQuietly(doc, candidate);
+      return renderSessionInvalidated(docId, "recover", null);
+    }
+
+    // 发布成功：记录一次成功写入后再构造回执；后续质检、回执或清理异常均不得把已发布文档改报失败。
+    writeTracker.record(docId);
+    long publishedGeneration = generations.getOrDefault(docId, 1L);
+    Map<String, Object> data = new LinkedHashMap<>();
+    data.put("docId", docId);
+    data.put("generation", publishedGeneration);
+    data.put("writeApplied", true);
+    data.put("styleProfile", chosenProfile.name());
+    data.put("paragraphCount", compiled.paragraphCount());
+    data.put("tableCount", compiled.tableCount());
+    data.put("warnings", compiled.warnings());
+    Map<String, Object> fallbackData = new LinkedHashMap<>(data);
+    String fallbackMessage =
+        "已用 Markdown 编译新文档并替换 " + docId + "（代次 " + publishedGeneration + "，writeApplied=true）";
+    return renderAfterCommit(
+        () -> {
+          String message =
+              "已用 Markdown 编译新文档并替换 "
+                  + docId
+                  + "：段落数 "
+                  + compiled.paragraphCount()
+                  + "，表格数 "
+                  + compiled.tableCount()
+                  + "，profile="
+                  + chosenProfile.name()
+                  + (compiled.warnings().isEmpty()
+                      ? ""
+                      : "，警告 " + compiled.warnings().size() + " 条")
+                  + qualityPostCondition(data, candidate);
+          return ToolResult.ok(data, message);
+        },
+        fallbackData,
+        fallbackMessage);
   }
 
   /**
@@ -195,6 +275,7 @@ public final class CompilerTools extends ToolkitToolContext {
     }
     Map<String, Object> data = new LinkedHashMap<>();
     data.put("docId", docId);
+    data.put("generation", generation);
     data.put("markdown", rendered.markdown());
     data.put("paragraphCount", rendered.paragraphs());
     data.put("tableCount", rendered.tables());
@@ -297,7 +378,10 @@ public final class CompilerTools extends ToolkitToolContext {
               + "不论先后顺序都判冲突整批报 invalid_argument，须拆两次调用且中间重新 read_document。"
               + "先校验全部 op 再写入：任一 op 非法或段落含超链接/图片/域/既有修订、目标带 rPrChange 无法安全切片则整批拒绝、零改动（预演与正式一致）。"
               + "每个段落锚点一批里至多一个改文本 op（tracked.*/replace_text），要改多处请拆两次调用且拆批之间必须重新 read_document。"
-              + "dry_run=true 只返回 planned。结果自带质量检查反馈（qualityIssues，提示性，除非用户要求排版规范无需处理）。")
+              + "dry_run=true 只返回 planned（writeApplied=false、不制作备份、不消耗读取快照）。结果自带质量检查反馈（qualityIssues，提示性，除非用户要求排版规范无需处理）。"
+              + "正式执行中若意外失败会自动撤销本批并返回 batch_rolled_back（writeApplied=false、generation 加 1、旧读取快照失效，需重新 read_document 后再编辑），之前成功的批次保留；"
+              + "预检拒绝返回原结构化错误码且零写入零备份；备份或恢复导致会话不可信时返回 backup_failed（原会话仍可用）或 session_invalidated（句柄失效不可再读写保存，需重新打开文件）。"
+              + "正式全批成功回执带 writeApplied=true 且 generation 不变（记录一次编译器写入）。")
   @ToolCapability(
       operation = CapabilityOperation.UPDATE,
       element = "document",
@@ -378,54 +462,92 @@ public final class CompilerTools extends ToolkitToolContext {
               + String.join("/", StyleProfile.builtins().keySet())
               + "）");
     }
+    boolean dry = Boolean.TRUE.equals(dryRun);
+    long currentGeneration = generations.getOrDefault(docId, 1L);
+    BatchRecovery recovery = batchRecoveryFactory.create(this, docId, doc);
+
+    final PatchEngine.PatchResult result;
     try {
-      PatchEngine.PatchResult result =
+      result =
           PatchEngine.applyFromRead(
               doc,
               coerceList(ops),
               profile,
-              Boolean.TRUE.equals(dryRun),
+              dry,
               references.readSnapshot(docId),
-              generations.getOrDefault(docId, 1L));
-      Map<String, Object> data = new LinkedHashMap<>();
-      data.put("docId", docId);
-      data.put("generation", generations.getOrDefault(docId, 1L));
-      if (result.dryRun()) {
-        data.put("dryRun", true);
-        data.put("planned", result.planned());
-        data.put("warnings", result.warnings());
-        String message = "dry-run 通过：将应用 " + result.applied() + " 个 op（未写入）";
-        return ToolResultRenderer.render(ToolResult.ok(data, message));
-      }
-      // 正式写入成功（含无位置 op）后旧读取快照立即失效；先清快照再做质检与回执构造。
-      references.clearReadSnapshot(docId);
-      data.put("applied", result.applied());
-      data.put("changed", result.changed());
-      data.put("warnings", result.warnings());
-      String message =
-          "已应用 "
-              + result.applied()
-              + " 个 op，触碰 "
-              + result.changed().size()
-              + " 个锚点"
-              + (result.warnings().isEmpty() ? "" : "，警告 " + result.warnings().size() + " 条")
-              + qualityPostCondition(data, doc);
-      return ToolResultRenderer.render(ToolResult.ok(data, message));
+              currentGeneration,
+              dry ? null : recovery::prepare);
     } catch (PatchEngine.PatchException e) {
-      // preflight 失败 = 零写入且保留快照（拒绝不消耗本次读取），回执携带结构化 code 与重读恢复办法。
+      // 预检失败 = 零写入、0 备份、保留快照、不换代、不计写入，回执携带结构化 code 与“文档未被修改”承诺。
+      recovery.discardStandbyQuietly();
       String msg = e.getMessage() == null ? "patch 预检未通过" : e.getMessage();
       if (!msg.contains("文档未被修改")) {
         msg = msg + "（已拒绝，文档未被修改）";
       }
       return ToolResultRenderer.render(ToolResult.fail(e.code(), msg));
+    } catch (BatchRecovery.BackupFailureException e) {
+      // beforeExecute 准备的备用件失败：异常类型独立于 PatchException/PatchExecutionException，精确区分原会话是否可用。
+      recovery.discardStandbyQuietly();
+      return e.sessionUsable()
+          ? renderBackupFailure(docId)
+          : renderSessionInvalidated(docId, e.phase(), null);
+    } catch (PatchEngine.PatchExecutionException e) {
+      // 已进入执行循环后的业务异常（含执行期 PatchException）：用备用件换入恢复或隔离失效。
+      Long newGeneration = recovery.rollback();
+      recovery.discardStandbyQuietly();
+      if (newGeneration != null) {
+        return renderBatchRolledBack(docId, newGeneration, "execute", e.opIndex());
+      }
+      return renderSessionInvalidated(docId, "recover", e.opIndex());
     } catch (RuntimeException e) {
-      // 执行期意外异常可能已部分写入：清除快照且绝不声称未修改。
-      references.clearReadSnapshot(docId);
+      // 兜底：进入业务执行循环前的非预检意外异常（未被上面三类覆盖）。不谎报已回滚，释放未发布备用件。
+      recovery.discardStandbyQuietly();
       return ToolResultRenderer.render(
           ToolResult.fail(
-              ToolResultCode.INVALID_ARGUMENT,
-              "patch 执行异常（文档可能被部分修改，建议 read_document 核对）: " + rootMessage(e)));
+              ToolResultCode.INVALID_ARGUMENT, "编辑未进入业务执行（预检阶段意外异常）: " + rootMessage(e)));
     }
+
+    if (result.dryRun()) {
+      Map<String, Object> data = new LinkedHashMap<>();
+      data.put("docId", docId);
+      data.put("generation", generations.getOrDefault(docId, 1L));
+      data.put("writeApplied", false);
+      data.put("dryRun", true);
+      data.put("planned", result.planned());
+      data.put("warnings", result.warnings());
+      String message = "dry-run 通过：将应用 " + result.applied() + " 个 op（未写入）";
+      return ToolResultRenderer.render(ToolResult.ok(data, message));
+    }
+
+    // 正式写入成功：先清读取快照并记录一次成功写入，再释放备用件，最后构造质检与回执。
+    references.clearReadSnapshot(docId);
+    writeTracker.record(docId);
+    long committedGeneration = generations.getOrDefault(docId, 1L);
+    recovery.discardStandbyQuietly();
+    Map<String, Object> data = new LinkedHashMap<>();
+    data.put("docId", docId);
+    data.put("generation", committedGeneration);
+    data.put("writeApplied", true);
+    data.put("applied", result.applied());
+    data.put("changed", result.changed());
+    data.put("warnings", result.warnings());
+    Map<String, Object> fallbackData = new LinkedHashMap<>(data);
+    String fallbackMessage =
+        "已应用 " + result.applied() + " 个 op（writeApplied=true，代次 " + committedGeneration + "）";
+    return renderAfterCommit(
+        () -> {
+          String message =
+              "已应用 "
+                  + result.applied()
+                  + " 个 op，触碰 "
+                  + result.changed().size()
+                  + " 个锚点"
+                  + (result.warnings().isEmpty() ? "" : "，警告 " + result.warnings().size() + " 条")
+                  + qualityPostCondition(data, document(docId));
+          return ToolResult.ok(data, message);
+        },
+        fallbackData,
+        fallbackMessage);
   }
 
   /**
@@ -444,7 +566,8 @@ public final class CompilerTools extends ToolkitToolContext {
               + "表格里任一单元格含 {{#key}} 的行是模板行，data[key] 为列表时按元素复制（行内 {{field}} "
               + "取元素字段，标量元素用 {{.}}，复制行保留模板行格式）。缺 key 的占位符保留原样并在 "
               + "warnings 里提示。用户给出「模板 + 数据」时用它，比逐段 edit 更稳。"
-              + "结果自带质量检查反馈（qualityIssues）。")
+              + "结果自带质量检查反馈（qualityIssues）。正式填充若中途失败会自动撤销本批（batch_rolled_back，代次加 1，需重新 read_document 后再编辑）；"
+              + "成功回执 writeApplied 表示是否实际写入文档（纯缺键未写入时为 false，不触发写入计数）并清除旧读取快照。")
   @ToolCapability(
       operation = CapabilityOperation.UPDATE,
       element = "document",
@@ -476,37 +599,67 @@ public final class CompilerTools extends ToolkitToolContext {
     if (data == null || data.isEmpty()) {
       return renderInvalidArgument("data 不能为空（至少给一个占位符的值）");
     }
+    // 句柄、expected_generation、非空 data 预检通过后：在调用 TemplateFiller.fill 前准备一次备用文档。
+    BatchRecovery recovery = batchRecoveryFactory.create(this, docId, doc);
     try {
-      TemplateFiller.FillResult result = TemplateFiller.fill(doc, data);
-      // 模板填充成功（含零命中）均视为文档被原地处理，旧读取快照失效。
-      references.clearReadSnapshot(docId);
-      Map<String, Object> out = new LinkedHashMap<>();
-      out.put("docId", docId);
-      out.put("generation", generations.getOrDefault(docId, 1L));
-      out.put("placeholdersFilled", result.placeholdersFilled());
-      out.put("rowsExpanded", result.rowsExpanded());
-      out.put("paragraphsDropped", result.paragraphsDropped());
-      out.put("warnings", result.warnings());
-      String message =
-          "已填充 "
-              + result.placeholdersFilled()
-              + " 个占位符，复制 "
-              + result.rowsExpanded()
-              + " 行，删除 "
-              + result.paragraphsDropped()
-              + " 段"
-              + (result.warnings().isEmpty()
-                  ? ""
-                  : "，警告 " + result.warnings().size() + " 条（缺数据的占位符保留原样）")
-              + qualityPostCondition(out, doc);
-      return ToolResultRenderer.render(ToolResult.ok(out, message));
-    } catch (RuntimeException e) {
-      references.clearReadSnapshot(docId);
-      return ToolResultRenderer.render(
-          ToolResult.fail(
-              ToolResultCode.INVALID_ARGUMENT,
-              "模板填充异常（文档可能被部分修改，建议 read_document 核对）: " + rootMessage(e)));
+      recovery.prepare();
+    } catch (BatchRecovery.BackupFailureException e) {
+      recovery.discardStandbyQuietly();
+      return e.sessionUsable()
+          ? renderBackupFailure(docId)
+          : renderSessionInvalidated(docId, e.phase(), null);
     }
+
+    final TemplateFiller.FillResult result;
+    try {
+      // 业务异常捕获区间严格只包 fill 本身，避免成功后的清快照/计数/回执异常被误判为填充失败。
+      result = TemplateFiller.fill(doc, data);
+    } catch (RuntimeException e) {
+      // 填充期任何 RuntimeException（含 toString 异常）都按执行失败处理：备用件换入恢复或会话隔离。
+      Long newGeneration = recovery.rollback();
+      recovery.discardStandbyQuietly();
+      if (newGeneration != null) {
+        return renderBatchRolledBack(docId, newGeneration, "fill", null);
+      }
+      return renderSessionInvalidated(docId, "recover", null);
+    }
+
+    // 填充正常返回：无论 writeApplied 真假均清除本句柄读取快照（第二期契约）；仅真实写入才 +1 写入计数。
+    references.clearReadSnapshot(docId);
+    if (result.writeApplied()) {
+      writeTracker.record(docId);
+    }
+    recovery.discardStandbyQuietly();
+    long committedGeneration = generations.getOrDefault(docId, 1L);
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("docId", docId);
+    out.put("generation", committedGeneration);
+    out.put("writeApplied", result.writeApplied());
+    out.put("placeholdersFilled", result.placeholdersFilled());
+    out.put("rowsExpanded", result.rowsExpanded());
+    out.put("paragraphsDropped", result.paragraphsDropped());
+    out.put("warnings", result.warnings());
+    Map<String, Object> fallbackData = new LinkedHashMap<>(out);
+    String fallbackMessage =
+        "模板填充完成（writeApplied=" + result.writeApplied() + "，代次 " + committedGeneration + "）";
+    return renderAfterCommit(
+        () -> {
+          String message =
+              "已填充 "
+                  + result.placeholdersFilled()
+                  + " 个占位符，复制 "
+                  + result.rowsExpanded()
+                  + " 行，删除 "
+                  + result.paragraphsDropped()
+                  + " 段"
+                  + (result.warnings().isEmpty()
+                      ? ""
+                      : "，警告 " + result.warnings().size() + " 条（缺数据的占位符保留原样）")
+                  + qualityPostCondition(out, document(docId));
+          return ToolResult.ok(out, message);
+        },
+        fallbackData,
+        fallbackMessage);
   }
 
   /**
@@ -571,7 +724,7 @@ public final class CompilerTools extends ToolkitToolContext {
   private String qualityPostCondition(Map<String, Object> data, Document doc) {
     List<Map<String, Object>> failed = new ArrayList<>();
     try {
-      for (QualityCheckTools.CheckResult cr : qualityCheck.runAllChecks(doc)) {
+      for (QualityCheckTools.CheckResult cr : qualityRunner.run(doc)) {
         if (cr.passed()) {
           continue;
         }
@@ -598,5 +751,76 @@ public final class CompilerTools extends ToolkitToolContext {
       names.add(String.valueOf(issue.get("name")));
     }
     return "，质量检查 " + failed.size() + " 项未过（" + String.join("/", names) + "，提示性：除非用户要求排版规范，无需主动修复）";
+  }
+
+  // ==================== 第三期批次恢复与回执兜底辅助 ====================
+
+  private String renderAfterCommit(
+      Supplier<ToolResult<?>> receiptBuilder,
+      Map<String, Object> fallbackData,
+      String fallbackMessage) {
+    try {
+      return resultRenderer.apply(receiptBuilder.get());
+    } catch (RuntimeException e) {
+      // 写入与计数均已提交确认：用原生渲染器输出只含已确认状态的简短成功回执，绝不改报失败诱发重试。
+      return ToolResultRenderer.render(
+          ToolResult.ok(new LinkedHashMap<>(fallbackData), fallbackMessage));
+    }
+  }
+
+  private String renderBackupFailure(String docId) {
+    Map<String, Object> data = new LinkedHashMap<>();
+    data.put("docId", docId);
+    data.put("generation", generations.getOrDefault(docId, 1L));
+    data.put("writeApplied", false);
+    data.put("phase", "backup");
+    String message = "批次备份准备失败，本批未进入业务写入，原会话与读取快照保持可用。请重试或重新 read_document 核对。";
+    return ToolResultRenderer.render(
+        ToolResult.fail(ToolResultCode.BACKUP_FAILED, message).mapData(data));
+  }
+
+  private String renderSessionInvalidated(String docId, String phase, Integer opIndex) {
+    Map<String, Object> data = new LinkedHashMap<>();
+    data.put("docId", docId);
+    data.put("writeApplied", false);
+    data.put("phase", phase);
+    if (opIndex != null) {
+      data.put("opIndex", opIndex);
+    }
+    // 固定文案：明确会话失效与未保存内容风险，禁止混入“已恢复/已回滚/未被修改”等误导表述。
+    String message = "会话已失效，不可继续读写或保存，此前未保存的修改可能已丢失。请重新打开文件后再操作。";
+    return ToolResultRenderer.render(
+        ToolResult.fail(ToolResultCode.SESSION_INVALIDATED, message).mapData(data));
+  }
+
+  private String renderBatchRolledBack(
+      String docId, long generation, String phase, Integer opIndex) {
+    Map<String, Object> data = new LinkedHashMap<>();
+    data.put("docId", docId);
+    data.put("generation", generation);
+    data.put("writeApplied", false);
+    data.put("phase", phase);
+    String message;
+    if (opIndex != null) {
+      data.put("opIndex", opIndex);
+      message = "op[" + opIndex + "] 执行失败，本批已撤销，之前成功的修改仍在会话中。请重新 read_document 后再编辑。";
+    } else {
+      message = "模板填充失败，本批已撤销，之前成功的修改仍在会话中。请重新 read_document 后再编辑。";
+    }
+    return ToolResultRenderer.render(
+        ToolResult.fail(ToolResultCode.BATCH_ROLLED_BACK, message).mapData(data));
+  }
+
+  private static void closeDistinctQuietly(Document... docs) {
+    Set<Document> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Document d : docs) {
+      if (d != null && seen.add(d)) {
+        try {
+          d.close();
+        } catch (RuntimeException ignored) {
+          // 清理异常不推翻已确定的隔离结果
+        }
+      }
+    }
   }
 }

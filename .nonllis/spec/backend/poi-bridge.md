@@ -775,6 +775,16 @@ When you encounter a docx feature that is NOT in the deep-wrap scope:
 
 This keeps the abstraction honest. "Not supported" is a valid, explicit answer.
 
+### N28 — 原子路径保存（`saveAtomically`）与会话实例替换的桥接边界
+
+第三期引入两条正交的安全契约：文件替换原子性（core）与批次失败时替换会话内活实例（toolkit）。
+
+- **`Document.saveAtomically(Path)` 不改变 holding-wrapper 生命周期**：它只在 core 内部包了一层包内 `AtomicPathSave`（`core/api/AtomicPathSave.java`，package-private，含包内可注入 `Operations` 接缝与 `TrackingOutputStream`），通过 `delegate` 现有写包能力输出到同目录唯一暂存文件，关闭后经 `Docx.open(temp)` 验证，最后 `Files.move(temp, target, ATOMIC_MOVE, REPLACE_EXISTING)`。成功后原 `Document` 的 `delegate`（`raw()`）和已发出的 `Paragraph`/`Run` 引用仍指向同一活对象——替换的是磁盘文件 inode，不是内存树。
+- **原子替换改变文件身份，权限位保留但硬链接不跟随**：覆盖已有文件时 POSIX 权限位先复制到暂存文件再移动（复制失败即停止）；其他硬链接仍指向旧 inode。不支持 `ATOMIC_MOVE` 时抛普通 `DocxIOException` 失败，**禁止**退回 `save(Path)` 的截断覆盖、先删后写或非原子复制。
+- **移动异常必须区分“已知未替换”与“结果未知”**：移动前故障与 `AtomicMoveNotSupportedException` / `MoveNotAppliedException` 抛普通 `DocxIOException`；移动调用抛其他异常且无法确认目标状态时抛 `DocxSaveUncertainException`（`DocxIOException` 子类）。测试须包含模拟移动已生效后抛错：断言绝不回写旧内存、绝不删除目标。
+- **POI 5.2.5 写包吞流异常陷阱**：`XWPFDocument.write(OutputStream)` 底层 `ZipContentTypeManager` 可能捕获部分流 `IOException` 仅打日志后继续，后续 `OpenXML4JException`/`OpenXML4JRuntimeException` 包装还可能丢失原始 cause。`AtomicPathSave` 用 `TrackingOutputStream` 记录首次流 `IOException`：POI 吞错返回或抛出无 cause 包装异常时主动补抛原始异常作为主 `cause`，保证写失败必被拦截且 `getCause()` 指向首次 IO 故障。
+- **会话单批恢复只在失败时换实例**：`CompilerTools` 的 `editDocument`/`fillTemplate` 正式写入前经内存 `save(OutputStream) → Docx.open(InputStream)` 预开备用 `Document`（不创建磁盘临时文件、不注册新句柄），业务成功时仍在原 `Document.raw()` 上工作并关闭备用件（不换代、不清 `RunRef`，只清位置读取快照）；业务执行期失败时才通过 `replaceSessionDocument` 换入备用件并关闭原污染树（句柄不变、`generation` +1、旧位置快照与 resolver 失效）。因此恢复后调用方旧的 `Document`/`Paragraph`/`Run`/`raw()` 包装对象不可再用，必须重新从 `session.getDocument(docId)` / `session.getElementResolver(docId)` 获取。生产包装类仍遵守 Rule 1 不子类化 `XWPF*`（测试中故障注入的 `XWPFDocument` 子类仅用于模拟异常）。
+
 ---
 
 ## Review checklist (POI-bridge specific)

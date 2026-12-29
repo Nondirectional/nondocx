@@ -24,7 +24,11 @@ public enum ToolResultCode {
   PARTIAL_FAILURE("partial_failure", "部分失败", true),
   DOCUMENT_CLOSED("document_closed", "文档已关闭", false),
   DOCUMENT_CORRUPT("document_corrupt", "文档损坏", false),
-  COMPATIBILITY_RISK("compatibility_risk", "兼容性风险", false);
+  COMPATIBILITY_RISK("compatibility_risk", "兼容性风险", false),
+  BACKUP_FAILED("backup_failed", "批次备份准备失败", true),
+  BATCH_ROLLED_BACK("batch_rolled_back", "批次已撤销", false),
+  SESSION_INVALIDATED("session_invalidated", "会话已失效", false),
+  SAVE_FAILED("save_failed", "保存失败", false);
 
   private final String value;
   private final String label;

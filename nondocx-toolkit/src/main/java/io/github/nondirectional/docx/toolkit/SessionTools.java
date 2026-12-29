@@ -4,6 +4,8 @@ import com.non.chain.tool.ToolDef;
 import com.non.chain.tool.ToolParam;
 import io.github.nondirectional.docx.core.Docx;
 import io.github.nondirectional.docx.core.api.Document;
+import io.github.nondirectional.docx.core.api.exception.DocxIOException;
+import io.github.nondirectional.docx.core.api.exception.DocxSaveUncertainException;
 import io.github.nondirectional.docx.toolkit.capability.CapabilityOperation;
 import io.github.nondirectional.docx.toolkit.capability.ParamCapability;
 import io.github.nondirectional.docx.toolkit.capability.ParamType;
@@ -15,6 +17,7 @@ import io.github.nondirectional.docx.toolkit.result.ToolResultCode;
 import io.github.nondirectional.docx.toolkit.result.ToolResultRenderer;
 import io.github.nondirectional.docx.toolkit.view.DocumentViewService;
 import io.github.nondirectional.docx.toolkit.view.dto.StatsView;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
@@ -34,7 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * <p><b>返回值约定。</b> 统一返回 {@code String}（nonchain 的 {@code ToolRegistry} 走 {@code
  * result.toString()}）。 失败返回 <em>中文错误描述串</em>而非抛异常——Agent 能把错误读回并自行修正，更贴合 Agent 循环语义。
  */
-public final class SessionTools extends ToolkitToolContext {
+public class SessionTools extends ToolkitToolContext {
 
   /** 创建一份<b>独立</b>会话（拥有自己的 sessions/seq）。门面会复用本实例的会话状态注入给其它工具。 */
   public SessionTools() {
@@ -59,6 +62,27 @@ public final class SessionTools extends ToolkitToolContext {
   /** 暴露共享 generation 状态供门面注入给其它工具类。 */
   Map<String, Long> sharedGenerations() {
     return generations;
+  }
+
+  /** 暴露共享编译器写入计数器供门面注入给编译器工具。 */
+  CompilerWriteTracker sharedWriteTracker() {
+    return writeTracker;
+  }
+
+  /**
+   * 返回指定有效句柄的编译器成功写入次数（只读，不加 {@link ToolDef}）。
+   *
+   * <p>计数不依赖 POI 实例，句柄换代（如 reopen 或恢复换入）不重置，关闭或隔离后释放。
+   *
+   * @param docId 有效文档句柄
+   * @return 当前句柄累计的编译器成功写入次数
+   * @throws IllegalArgumentException 如果句柄不存在、已关闭或因隔离而失效
+   */
+  public long compilerWriteCount(String docId) {
+    if (docId == null || sessions.get(docId) == null) {
+      throw new IllegalArgumentException("文档句柄不存在或已失效: " + docId);
+    }
+    return writeTracker.count(docId);
   }
 
   /**
@@ -131,11 +155,15 @@ public final class SessionTools extends ToolkitToolContext {
   }
 
   /**
-   * 把指定文档保存到输出路径（落盘）。
+   * 把指定文档以同目录暂存与原子替换方式安全保存到输出路径（落盘）。
+   *
+   * <p>保存成功不增加 generation 或编译器写入计数，也不清除读取快照。句柄不存在返回 {@code document_closed}； 可确认未替换目标的保存失败返回 {@code
+   * save_failed}（{@code data.targetState=unchanged}）； 移动后结果无法确认时返回 {@code save_failed}（{@code
+   * data.targetState=unknown}）。
    *
    * @param docId 文档句柄
    * @param outputPath 输出文件路径
-   * @return 保存结果（含输出路径）；失败返回中文错误串
+   * @return 保存结果（含输出路径）；失败返回中文结构化错误串
    */
   @ToolDef(name = "save_docx", description = "把指定 docId 的文档保存到 output_path（覆盖写），返回保存结果")
   @ToolCapability(operation = CapabilityOperation.SESSION)
@@ -153,20 +181,58 @@ public final class SessionTools extends ToolkitToolContext {
       return ToolResultRenderer.render(result);
     }
     try {
-      Path out = Path.of(outputPath);
-      Path parent = out.toAbsolutePath().getParent();
-      if (parent != null) {
-        Files.createDirectories(parent);
+      if (outputPath == null || outputPath.isBlank()) {
+        throw new IllegalArgumentException("保存目标路径不能为空");
       }
-      doc.save(out);
-      ToolResult<String> result =
-          ToolResult.ok(out.toAbsolutePath().toString(), "已保存到 " + out.toAbsolutePath());
+      Path saved = saveAtomically(docId, Path.of(outputPath));
+      ToolResult<String> result = ToolResult.ok(saved.toString(), "已保存到 " + saved);
       return ToolResultRenderer.render(result);
+    } catch (DocxSaveUncertainException e) {
+      Map<String, Object> data = new LinkedHashMap<>();
+      data.put("docId", docId);
+      data.put("targetState", "unknown");
+      String msg = "保存结果无法确认，请核对目标文件 " + outputPath + "（" + rootMessage(e) + "）";
+      return ToolResultRenderer.render(
+          ToolResult.fail(ToolResultCode.SAVE_FAILED, msg, "核对磁盘文件后再决定是否重试").mapData(data));
     } catch (Exception e) {
-      String msg = "无法保存到 " + outputPath + "（" + rootMessage(e) + "）";
-      ToolResult<Void> result = ToolResult.fail(ToolResultCode.INVALID_ARGUMENT, msg);
-      return ToolResultRenderer.render(result);
+      Map<String, Object> data = new LinkedHashMap<>();
+      data.put("docId", docId);
+      data.put("targetState", "unchanged");
+      String msg = "无法保存到 " + outputPath + "（" + rootMessage(e) + "）；原文件未被替换";
+      return ToolResultRenderer.render(
+          ToolResult.fail(ToolResultCode.SAVE_FAILED, msg, "可改用支持原子移动的本机目录后重试").mapData(data));
     }
+  }
+
+  /**
+   * Java 安全保存入口：使用 {@link Document#saveAtomically(Path)} 原子替换目标文件（不加 {@link ToolDef}）。
+   *
+   * @param docId 文档句柄
+   * @param target 目标路径
+   * @return 已确认保存的绝对路径
+   * @throws IllegalArgumentException 如果句柄不存在或已失效、目标参数不合法
+   * @throws DocxIOException 如果写入、验证或不支持原子移动导致保存失败（目标未替换）
+   * @throws DocxSaveUncertainException 如果移动后结果无法确认
+   */
+  public Path saveAtomically(String docId, Path target) {
+    if (target == null) {
+      throw new IllegalArgumentException("保存目标路径不能为 null");
+    }
+    Document doc = docId == null ? null : sessions.get(docId);
+    if (doc == null) {
+      throw new IllegalArgumentException("文档句柄不存在或已失效: " + docId);
+    }
+    Path abs = target.toAbsolutePath();
+    Path parent = abs.getParent();
+    if (parent != null) {
+      try {
+        Files.createDirectories(parent);
+      } catch (IOException e) {
+        throw new DocxIOException("无法创建保存目录 " + parent, e);
+      }
+    }
+    doc.saveAtomically(abs);
+    return abs;
   }
 
   /**
@@ -183,6 +249,7 @@ public final class SessionTools extends ToolkitToolContext {
     Document doc = sessions.remove(docId);
     generations.remove(docId);
     references.invalidate(docId);
+    writeTracker.remove(docId);
     if (doc == null) {
       ToolResult<Void> result = ToolResult.ok("文档 " + docId + " 未打开（视为已关闭）");
       return ToolResultRenderer.render(result);

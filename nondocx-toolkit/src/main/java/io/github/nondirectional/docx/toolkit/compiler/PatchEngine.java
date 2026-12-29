@@ -40,8 +40,9 @@ import java.util.regex.Pattern;
  *
  * <p><b>原子性。</b> 先 preflight 全部 op：锚点存在、参数合法、{@code find}
  * 非空且在段落文本中（按从左到右非重叠匹配）、段落结构支持目标范围的安全映射与切片（core 只读预检）、 行列在界内、表格块只允许插到文档末尾、被本 patch 前序 op
- * 删除的锚点不得再引用。任一可预见失败抛 {@link PatchException}，<b>零写入</b>（预演与正式调用同一预检）。
- * 写入开始后的意外异常直接上抛（由工具层报告「可能部分应用」）。
+ * 删除的锚点不得再引用。任一可预见失败抛 {@link PatchException}，<b>零写入</b>（预演与正式调用同一预检）。 写入开始后的任何 {@link
+ * RuntimeException}（含执行期抛出的 {@code PatchException}）统一包装为 {@link PatchExecutionException}（携带从 0 开始的
+ * op 下标与原始 cause）上抛，供上层工具触发批次恢复；{@link PatchException} 只代表预检拒绝。
  *
  * <p><b>op 集（v6，14 种）：</b>
  *
@@ -117,6 +118,42 @@ public final class PatchEngine {
     }
   }
 
+  /**
+   * 批次正式执行阶段失败：携带从 0 开始的 op 下标并保留原始 cause，供工具层触发批次恢复。
+   *
+   * <p>与只代表预检拒绝的 {@link PatchException} 区分：本异常抛出时目标 op 可能已产生局部副作用。
+   */
+  public static final class PatchExecutionException extends RuntimeException {
+
+    private final int opIndex;
+
+    /** 包装执行期异常，下标从 0 开始。 */
+    public PatchExecutionException(int opIndex, Throwable cause) {
+      super("op[" + opIndex + "] 执行失败: " + rootCauseText(cause), cause);
+      this.opIndex = opIndex;
+    }
+
+    /** 失败操作的从 0 开始下标。 */
+    public int opIndex() {
+      return opIndex;
+    }
+
+    private static String rootCauseText(Throwable cause) {
+      if (cause == null) {
+        return "未知执行异常";
+      }
+      Throwable cur = cause;
+      String message = cur.getMessage();
+      while (cur.getCause() != null && cur.getCause() != cur) {
+        cur = cur.getCause();
+        if (cur.getMessage() != null && !cur.getMessage().isBlank()) {
+          message = cur.getMessage();
+        }
+      }
+      return message == null || message.isBlank() ? "执行期异常" : message;
+    }
+  }
+
   /** 一次 patch 的结果（执行或 dry-run）。 */
   public static final class PatchResult {
 
@@ -179,7 +216,7 @@ public final class PatchEngine {
    */
   public static PatchResult apply(
       Document doc, List<Object> ops, StyleProfile profile, boolean dryRun) {
-    return applyInternal(doc, ops, profile, dryRun, null);
+    return applyInternal(doc, ops, profile, dryRun, null, null);
   }
 
   /**
@@ -204,12 +241,46 @@ public final class PatchEngine {
       boolean dryRun,
       ReadSnapshot readSnapshot,
       long currentGeneration) {
+    return applyFromRead(doc, ops, profile, dryRun, readSnapshot, currentGeneration, null);
+  }
+
+  /**
+   * 带首条写入前回调的严格入口：在全部预检通过且非 dry-run 时、执行第一条计划前恰好调用一次 {@code beforeExecute}。
+   *
+   * <p>供工具层在即将写入前准备备用文档：{@code dryRun=true} 或任一预检失败（含同批回复冲突）均不调用； 回调自身抛出的 {@link RuntimeException}
+   * 原样向外传播（不包成 {@link PatchException} 或 {@link PatchExecutionException}）。 同一批 {@code plannedOps}
+   * 继续执行，不重复规划。本方法不注册为模型工具。
+   *
+   * @param doc 活文档
+   * @param ops op 的 Map 列表（只读，不被原地修改）
+   * @param profile set_style 用的样式 profile
+   * @param dryRun {@code true} 只返回计划，不写入，也不调用 {@code beforeExecute}
+   * @param readSnapshot 当前句柄最近一次成功 {@code read_document} 的快照；无则 {@code null}
+   * @param currentGeneration 当前会话 generation
+   * @param beforeExecute 首条写入前回调；{@code null} 时不调用
+   * @return 执行或预演结果
+   * @throws PatchException 预检失败（携带 {@link ToolResultCode}，零写入）
+   * @throws PatchExecutionException 执行循环内业务异常（含执行期抛出的 {@code PatchException}），携带从 0 开始的 opIndex
+   */
+  public static PatchResult applyFromRead(
+      Document doc,
+      List<Object> ops,
+      StyleProfile profile,
+      boolean dryRun,
+      ReadSnapshot readSnapshot,
+      long currentGeneration,
+      Runnable beforeExecute) {
     return applyInternal(
-        doc, ops, profile, dryRun, new ReadContext(readSnapshot, currentGeneration));
+        doc, ops, profile, dryRun, new ReadContext(readSnapshot, currentGeneration), beforeExecute);
   }
 
   private static PatchResult applyInternal(
-      Document doc, List<Object> ops, StyleProfile profile, boolean dryRun, ReadContext ctx) {
+      Document doc,
+      List<Object> ops,
+      StyleProfile profile,
+      boolean dryRun,
+      ReadContext ctx,
+      Runnable beforeExecute) {
     if (ops == null || ops.isEmpty()) {
       throw new PatchException("ops 为空，至少传一条操作");
     }
@@ -235,10 +306,19 @@ public final class PatchEngine {
     if (dryRun) {
       return new PatchResult(true, plannedOps.size(), List.of(), List.of(), plannedText);
     }
+    if (beforeExecute != null) {
+      // 回调抛出的 RuntimeException 原样向外传播，不包装成预检 PatchException 或执行期 PatchExecutionException。
+      beforeExecute.run();
+    }
     List<String> changed = new ArrayList<>();
     List<String> warnings = new ArrayList<>();
-    for (PlannedOp planned : plannedOps) {
-      planned.execute(doc, snapshot, changed, warnings, p);
+    for (int opIndex = 0; opIndex < plannedOps.size(); opIndex++) {
+      PlannedOp planned = plannedOps.get(opIndex);
+      try {
+        planned.execute(doc, snapshot, changed, warnings, p);
+      } catch (RuntimeException e) {
+        throw new PatchExecutionException(opIndex, e);
+      }
     }
     return new PatchResult(false, plannedOps.size(), changed, warnings, List.of());
   }
@@ -1470,8 +1550,9 @@ public final class PatchEngine {
   /** 修订作者必填（空白拒绝）。 */
   private static String author(Map<String, Object> op, int index) {
     String author = op.get("author") == null ? "" : String.valueOf(op.get("author")).trim();
-    if (author.isEmpty()) {
-      throw new PatchException("op[" + index + "] 缺少必填字段 author（修订作者，Word 修订窗格显示它）");
+    // 与 core Paragraph.requireAuthor 的 String.isBlank() 对齐：trim() 不去除 U+3000，需用 isBlank() 覆盖全角空格。
+    if (author.isBlank()) {
+      throw new PatchException("op[" + index + "] author 不能为空或仅含空白字符（修订/批注作者，Word 窗格显示它）");
     }
     return author;
   }
