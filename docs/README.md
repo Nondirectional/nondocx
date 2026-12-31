@@ -23,6 +23,7 @@
 | 09 | [FAQ 与已知边界](./09-faq-and-boundaries.md) | TOC 只读、WPS 兼容、id 跨 save 不稳定 …… |
 | 10 | [OfficeCLI DOCX 可学习项](./10-officecli-docx-learning-todolist.md) | 与 OfficeCLI 对比后的能力 TODO 清单 |
 | 11 | [Agent 写作架构建议](./11-agent-authoring-architecture.md) | 从「61 个工具」转向「文档 IR + 编译器」的复盘与路线 |
+| 12 | [DOCX 格式理解能力建设计划](./12-format-understanding-plan.md) | 从生效格式解析到 Agent 视图的四阶段计划与验收样例 |
 
 ---
 
